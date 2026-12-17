@@ -28,28 +28,56 @@ import {
 import { resolveCliVersion } from "../version.js";
 import { systemdServiceName } from "../services/service-manager.js";
 
-const ORIGINAL_ENV = { ...process.env };
+// A temporary HOME cannot isolate the user's launchd domain or systemd bus.
+// Tests exercising an installed service inject a simulated manager explicitly.
+vi.mock("../services/service-manager.js", async (importOriginal) => {
+  const { launchdServiceName, systemdServiceName } = await importOriginal<typeof import("../services/service-manager.js")>();
+  return {
+    launchdServiceName,
+    systemdServiceName,
+    detectServiceManager: vi.fn(async () => ({ supported: false, reason: "No service in this fixture" })),
+  };
+});
+
+const unexpectedCommand = vi.hoisted(() => vi.fn());
+
+// Only the diagnostics test starts a real process. Catch attempts even when
+// a service manager swallows the launch error and reports "not installed".
+vi.mock("node:child_process", async (importOriginal) => {
+  const { execFile } = await importOriginal<typeof import("node:child_process")>();
+  return {
+    execFile(file: string, ...args: unknown[]) {
+      if (file !== process.execPath) {
+        unexpectedCommand(file, args[0]);
+        throw new Error("Unexpected command in installer test");
+      }
+      return Reflect.apply(execFile, undefined, [file, ...args]);
+    },
+  };
+});
 
 describe("managed install commands", () => {
   let root: string;
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-install-command-"));
-    process.env = {
-      ...ORIGINAL_ENV,
-      HOME: path.join(root, "home"),
-      PAPERCLIP_HOME: path.join(root, "home", ".paperclip"),
-      PATH: "/usr/bin:/bin",
-      SHELL: "/bin/bash",
-    };
+    unexpectedCommand.mockClear();
+    vi.stubEnv("HOME", path.join(root, "home"));
+    vi.stubEnv("PAPERCLIP_HOME", path.join(root, "home", ".paperclip"));
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "install-fixture");
+    vi.stubEnv("PATH", path.join(root, "bin"));
+    vi.stubEnv("SHELL", "/bin/bash");
+    vi.stubEnv("GH_TOKEN", undefined);
+    vi.stubEnv("GITHUB_TOKEN", undefined);
     fs.mkdirSync(process.env.HOME!, { recursive: true });
     vi.spyOn(console, "log").mockImplementation(() => undefined);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    process.env = { ...ORIGINAL_ENV };
+    vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });
+    expect(unexpectedCommand).not.toHaveBeenCalled();
   });
 
   it("selects stable, canary, and exact-version npm sources", () => {
@@ -179,7 +207,7 @@ describe("managed install commands", () => {
   });
 
   it("builds git checkouts with NODE_ENV cleared so ambient production mode keeps devDependencies", async () => {
-    process.env.NODE_ENV = "production";
+    vi.stubEnv("NODE_ENV", "production");
     const sha = "d".repeat(40);
     const runCommand = createGitCheckoutRunCommand(sha);
     await expect(installGitPayload("paperclipai/paperclip", sha, runCommand, resolveInstallStorePaths())).resolves.toMatchObject({ version: "0.3.1", reused: false });
