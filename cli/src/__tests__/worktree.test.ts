@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -72,6 +73,22 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+
+// The macOS sandbox denies process enumeration. Supply only the test
+// worker's start time so the port registry still acquires its real lock.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  if (process.platform !== "darwin") return actual;
+  return {
+    ...actual,
+    execFileSync(file: string, ...args: unknown[]) {
+      if (file === "ps" && isDeepStrictEqual(args, [["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }])) {
+        return "Mon Jan  1 00:00:00 2024\n";
+      }
+      return Reflect.apply(actual.execFileSync, undefined, [file, ...args]);
+    },
+  };
+});
 
 const ORIGINAL_CWD = process.cwd();
 const ORIGINAL_ENV = { ...process.env };
