@@ -7,6 +7,11 @@ const checks = ["build", "typecheck", "test"];
 const toolFile = /^scripts\/(?:self-development|local-release)\/[\w.-]+\.mjs$/;
 const cliTests = ["install-command", "install-store", "worktree", "worktree-merge-history"]
   .map(name => `cli/src/__tests__/${name}.test.ts`);
+const runnerTests = ["pr-mode", "shard"].map(name => `scripts/__tests__/run-vitest-stable-${name}.test.mjs`);
+const cleanupTest = "packages/db/src/test-postgres-command.test.ts";
+const runnerInputs = new Set([
+  "scripts/run-vitest-stable.mjs", "packages/db/src/test-process-tree.ts", ...runnerTests, cleanupTest,
+]);
 const toolInputs = new Set([
   ...cliTests, "cli/src/commands/install.ts", "cli/src/commands/install-git.ts", "cli/src/commands/worktree.ts",
   "scripts/self-development/.node-version", "scripts/self-development/README.md", "scripts/local-release/README.md",
@@ -53,18 +58,19 @@ async function plan({ git }, base, sha) {
   await git("merge-base", "--is-ancestor", base, sha);
   const changed = (await git("diff", "--name-only", "--no-renames", "-z", base, sha, "--")).split("\0").filter(Boolean);
   const tracked = new Set((await git("ls-files", "-z", "--", "scripts/self-development", "scripts/local-release",
-    ...cliTests, ...modelTests)).split("\0").filter(Boolean));
+    ...cliTests, ...modelTests, ...runnerTests, cleanupTest)).split("\0").filter(Boolean));
   const modules = [...tracked].filter(file => toolFile.test(file));
   const tool = file => toolFile.test(file) || toolInputs.has(file);
   const product = !changed.length || changed.some(file => !tool(file));
   const models = !changed.length || changed.some(file => modelInputs.has(file));
-  const tools = changed.some(tool) || (!changed.length && modules.length > 0);
+  const testRunner = changed.some(file => runnerInputs.has(file));
+  const tools = testRunner || changed.some(tool) || (!changed.length && modules.length > 0);
   const toolDirs = new Set([...modules, ...changed.filter(file => toolFile.test(file))].map(dirname));
   const sync = changed.includes("server/src/services/local-model-sync.ts");
-  const unknown = changed.some(file => !tool(file) && !modelInputs.has(file)
+  const unknown = changed.some(file => !tool(file) && !modelInputs.has(file) && !runnerInputs.has(file)
     && !(sync && ["server/src/index.ts", "server/src/services/delivery-work-notifications.ts"].includes(file)));
-  const tests = [...(tools ? cliTests : []), ...(models ? modelTests : [])];
-  return { modules, toolDirs, tools, product, models, unknown, tests, tracked };
+  const tests = [...(tools ? cliTests : []), ...(models ? modelTests : []), ...(testRunner ? [cleanupTest] : [])];
+  return { modules, toolDirs, tools, product, models, testRunner, unknown, tests, tracked };
 }
 
 async function build({ pnpm }) {
@@ -74,16 +80,21 @@ async function build({ pnpm }) {
   await pnpm("--filter", "paperclipai", "build");
 }
 
-async function typecheck({ pnpm, node }, { modules, product, tools }) {
+async function typecheck({ pnpm, node }, { modules, product, tools, testRunner }) {
   if (tools) for (const file of modules) await node("--check", file);
+  if (testRunner) await pnpm("--filter", "@paperclipai/db", "typecheck");
   if (product) for (const name of ["shared", "server", "ui"]) await pnpm("--filter", `@paperclipai/${name}`, "typecheck");
   await pnpm("--filter", "paperclipai", "typecheck");
 }
 
-async function test({ pnpm, node }, { modules, toolDirs, tools, models, tests, tracked, unknown }, base, sha) {
+async function test({ pnpm, node }, { modules, toolDirs, tools, models, testRunner, tests, tracked, unknown }, base, sha) {
   // Only explicit scopes bypass incremental selection. Any nonzero result
   // (including broader coverage requested via exit 2) blocks other changes.
   if (unknown) await pnpm("verify", "--base", base, "--no-cache");
+  if (testRunner) {
+    requireCondition(runnerTests.every(file => tracked.has(file)), "Missing test runner coverage.");
+    await node("--test", "--test-concurrency=1", ...runnerTests);
+  }
   if (models) await node("tests/runner-e2e/source-sdk-public-inputs.mjs", sha, "--check");
   if (tools && toolDirs.size) {
     const native = modules.filter(file => file.endsWith(".test.mjs"));

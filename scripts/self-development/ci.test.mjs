@@ -142,6 +142,42 @@ test("postflight invalidates all results on source or target drift", async () =>
   assert.equal(posts.length, 3);
 });
 
+const runnerSuites = ["scripts/__tests__/run-vitest-stable-pr-mode.test.mjs",
+  "scripts/__tests__/run-vitest-stable-shard.test.mjs", "packages/db/src/test-postgres-command.test.ts"];
+
+test("runner changes exercise both launcher suites and database cleanup on the PR and merge", async () => {
+  for (const pr of [3, undefined]) {
+    for (const path of ["scripts/run-vitest-stable.mjs", "packages/db/src/test-process-tree.ts", ...runnerSuites]) {
+      const { input, calls } = fixture({ pr, changed: [path], tracked: [...modules, ...cli, ...runnerSuites] });
+      await qualify(input);
+      for (const pkg of ["db", "shared", "server", "ui"]) {
+        assert.ok(calls.includes("pnpm --filter @paperclipai/" + pkg + " typecheck"));
+      }
+      assert.ok(calls.includes("node --test --test-concurrency=1 " + runnerSuites.slice(0, 2).join(" ")));
+      assert.ok([...cli, runnerSuites[2]].every(file => calls.at(-1).includes(file)));
+      assert.ok(!calls.some(command => command.startsWith("pnpm verify ")));
+    }
+  }
+});
+
+test("missing, failing and unrecognized runner coverage blocks publication of a passing receipt", async () => {
+  for (const failure of ["missing", "database", "launcher", "unknown"]) {
+    const changed = ["scripts/run-vitest-stable.mjs", "cli/src/commands/install.ts"];
+    if (failure === "unknown") changed.push("scripts/run-vitest-other.mjs");
+    const tracked = [...modules, ...cli, ...runnerSuites];
+    if (failure === "missing") tracked.splice(tracked.indexOf(runnerSuites[0]), 1);
+    const { input, state, posts, calls } = fixture({ changed, tracked });
+    state.execute = command => {
+      if (failure === "unknown" && command.startsWith("pnpm verify ")) return { code: 2 };
+      if (failure === "database" && command.includes(runnerSuites[2])) return { code: 1 };
+      if (failure === "launcher" && command.includes(runnerSuites[1])) return { code: 1 };
+    };
+    await assert.rejects(qualify(input));
+    assert.equal(posts.at(-1).state, "failure");
+    if (failure === "unknown") assert.ok(calls.at(-1).startsWith("pnpm verify "));
+  }
+});
+
 test("unexpected paths require fresh selection and broad coverage never passes", async () => {
   for (const path of ["server/src/routes/issues.ts", "cli/src/commands/install-unknown.ts", ".github/workflows/pr.yml", "pnpm-lock.yaml"]) {
     const { input, state, calls, posts } = fixture({ changed: [tool, path] });
