@@ -1809,7 +1809,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   });
 
   describe("local endpoint models", () => {
-    async function board(userId = "alice", deploymentMode: "local_trusted" | "authenticated" = "local_trusted") {
+    const owner = "local-catalog-owner";
+    beforeAll(async () => {
+      await db.insert(companyMemberships).values({
+        companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member",
+      });
+    });
+
+    async function board(userId = owner, deploymentMode: "local_trusted" | "authenticated" = "local_trusted") {
       const { errorHandler } = await import("../middleware/index.js");
       const app = express();
       app.use(express.json());
@@ -1822,7 +1829,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       return request(app);
     }
     const url = (id: string, company: string = companyId) => `/api/companies/${company}/ai-connections/${id}/local-models`;
-    const saveEndpoint = (baseUrl: string) => service.save(companyId, "alice", {
+    const saveEndpoint = (baseUrl: string) => service.save(companyId, owner, {
       provider: "openai", method: "api_key", ownership: "personal", name: "Local model catalog",
       allAgents: false, agentIds: [agentId],
       routing: { kind: "local", protocol: "responses", auth: "none", baseUrl, models: [{ id: "original" }] },
@@ -1842,7 +1849,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       try {
         const baseUrl = `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`;
         const { connectionId, grantId } = await saveEndpoint(baseUrl);
-        const saved = async () => (await service.list(companyId, "alice")).find(account => account.id === connectionId);
+        const saved = async () => (await service.list(companyId, owner)).find(account => account.id === connectionId);
         const client = await board();
         const target = url(connectionId);
         const enabled = await client.put(target).send({ autoSync: true }).expect(200);
@@ -1887,20 +1894,20 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     it("rejects non-owners, other companies, non-local accounts and routing overrides", async () => {
       const baseUrl = "http://127.0.0.1:9000/v1";
       const { connectionId } = await saveEndpoint(baseUrl);
-      const other = await create("alice", "Non-local model catalog");
+      const other = await create(owner, "Non-local model catalog");
       const client = await board();
       const target = url(connectionId);
       const edit = { models: [{ id: "replacement" }] };
       await client.put(target).send({ ...edit, baseUrl: "http://localhost:9001/v1" }).expect(400);
       await client.put(target).send({ ...edit, auth: "bearer" }).expect(400);
       await client.put(target).send({ models: [...edit.models, ...edit.models] }).expect(400);
-      const hosted = await board("alice", "authenticated");
+      const hosted = await board(owner, "authenticated");
       await hosted.put(target).send(edit).expect(403);
       const nonOwner = await board("bob");
       expect((await nonOwner.put(target).send(edit)).status).toBeOneOf([403, 404]);
       expect((await client.put(url(connectionId, otherCompanyId)).send(edit)).status).toBeOneOf([403, 404]);
       expect((await client.put(url(other.connectionId)).send(edit)).status).toBeOneOf([403, 422]);
-      const saved = (await service.list(companyId, "alice")).find(account => account.id === connectionId);
+      const saved = (await service.list(companyId, owner)).find(account => account.id === connectionId);
       expect(saved?.routing).toMatchObject({ baseUrl, auth: "none", models: [{ id: "original" }] });
     });
   });
