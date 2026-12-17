@@ -86,10 +86,13 @@ After the switch, verify the new process, commit, package, readiness, UI,
 task and handoff report. Replay the same request after an interrupted
 acknowledgment. On operator startup run `recoverRelease` before admitting a
 new request. It compares the journal, link, manifest, process and database
-evidence. It can restore the recorded previous package when safe. A
-`manual` result blocks new releases. Preserve both packages, pause changes
-and inspect the journal and backups. Never toggle versions repeatedly or
-restore a live database automatically.
+evidence. It can restore the recorded previous package when safe.
+
+Before the journal reaches `switching`, a `manual` result ends that request
+and leaves other requests eligible. From `switching` onward, a `manual`
+result also blocks new releases. Preserve both packages, pause changes and
+inspect the journal and backups. Never toggle versions repeatedly or restore
+a live database automatically.
 
 Run the failure and recovery tests only in a disposable sandbox with
 workspace dependencies installed. The launchd tests use a simulated service
@@ -98,3 +101,126 @@ manager.
 ```sh
 node --test --test-concurrency=1 scripts/local-release/{activate,backup,launchd}.test.mjs
 ```
+
+## Run the local controller
+
+The macOS driver in `host.mjs` connects the
+[maintenance task](../self-development/README.md) to the release process.
+It runs outside Paperclip. Pin a reviewed copy of the tree and its
+dependencies in a private operator directory. Run a frozen install in
+a separate sandbox, build the shared package, then make the tool copy
+read-only to development jobs. The controller imports the install store
+and the restart intent writer from its own copy. Upgrading the application
+never upgrades that copy.
+
+Use an absolute path to an operator-owned, single-link JSON file with mode
+`0600` outside every checkout. Keep state and caches in separate private
+directories with mode `0700`. Use a distinct state directory for each
+installation and instance. Supply these settings.
+
+| Fields | Value |
+| --- | --- |
+| `repo`, `repoId` | Exact public GitHub owner/name and numeric repository ID |
+| `companyId`, `projectId` | UUIDs from the dedicated maintenance project |
+| `mirror` | Clean, non-shallow project clone at `origin/local-stable` |
+| `gitleaks`, `cacheRoot` | Trusted Gitleaks v8 binary and reviewed build caches for Corepack, pnpm, npm, Cargo and rustup |
+| `stateDir`, `cwd` | Private controller state and a neutral working directory outside Git |
+| `installHome`, `instanceHome`, `instanceId`, `configPath` | Managed installation home, server state home, instance name and exact instance configuration |
+| `baseUrl`, `protectedPorts` | Exact loopback HTTP origin and an array of protected ports including the live API and PostgreSQL |
+| `env`, `backupPaths` | Minimal service home and tool path for backup commands, plus regular files to preserve such as the wrapper and shim |
+| `launchd` | The GUI user ID in `uid`, service `label`, `serviceEnvironment`, `shim`, `serviceLog`, `serviceErr`, `databaseDir`, original managed npm package in `originalPayloadPath`, and the same `configPath`, `cwd` and `installHome` |
+
+Use absolute canonical paths. Configure `launchd.neutralCwdOnRollback` if
+the original wrapper enters an unrelated Git repository. The operator
+process needs local board access, including the event socket, and an
+authenticated GitHub CLI. The publisher can push a new task branch and
+create a draft PR. The watcher reads the repository and writes commit
+statuses. Neither command merges PRs or changes repository permissions.
+Keep credentials out of command lines, tracked files, logs and task prompts.
+
+Set `CONTROL` to the pinned `host.mjs` and `CONFIG` to the private JSON file.
+Run the watcher as a separate supervised process with a fixed Node path
+and private log files. A user LaunchAgent can run the following command at
+login. Keep the launch configuration and its working directory outside
+the project and the managed install.
+
+```sh
+node "$CONTROL" watch --config "$CONFIG"
+```
+
+### Hand off a change
+
+Use the worktree created for the issue. Set `BASE` to the full commit at
+`origin/local-stable`. Select two unused ports. Initialize the task once
+before editing, then commit the changes in that task's worktree using a
+public author identity. Keep the agent in an isolated environment without
+operator or service access. The built-in sandbox applies to the commands
+the operator launches. It does not constrain unrelated tools or agents.
+
+```sh
+node "$CONTROL" init --config "$CONFIG" --issue "$ISSUE" --base "$BASE" \
+  --workspace "$WORKTREE" --server "$TEST_HTTP" --database "$TEST_PG"
+
+HEAD_SHA=$(git -C "$WORKTREE" rev-parse HEAD)
+node "$CONTROL" deliver --config "$CONFIG" --issue "$ISSUE" --base "$BASE" \
+  --head "$HEAD_SHA" --test "$TEST_FILE" --body "$PR_BODY_FILE" \
+  --slug "$PUBLIC_SLUG" --title "$PUBLIC_TITLE"
+```
+
+The trusted publisher checks task eligibility and verifies the exact
+committed head. Repeat `--test` for additional test files. To inspect the
+bundle before publication, use `verify` with the same issue, workspace,
+base, ports, head and tests, then `publish` with the public fields, issue,
+base and head. Exit 2 from `verify` requires broader checks. A successful
+focused test can produce a bundle, but every publication still requires
+independent qualification. Test failures produce a private task receipt.
+An agent may submit one fresh correction after a failure. A second failure
+requires operator review. Reusing an old head cannot clear the failure.
+
+The watcher accepts work product events as hints and reads back the
+authorized project and task. A URL written on a task cannot register
+a release. Only the trusted publisher or an operator using `bind` can pin
+a task, PR number, branch, base and head. The watcher checks the exact PR
+head, waits for independent review and merge, then checks the actual merge
+commit again. It requires matching file trees, branch protection and the
+same three status IDs as the local records for each revision. It marks
+the matching draft PR card as merged, fetches the verified Git object
+again, builds a fresh package and tests it with a disposable database,
+task and attachment. A separate release record shows which commit is
+running and which commit awaits approval. Check this record to confirm
+deployment or rollback.
+
+### Decide whether to switch
+
+```sh
+node "$CONTROL" status --config "$CONFIG" --issue "$ISSUE" --pr "$PR"
+```
+
+Compare the proposal to the checked PR, the current and candidate digests,
+the instance and the entire change since the running version. Stop if the
+packages, application state or migration history are incompatible. Only
+after the operator approves those exact values, record the decision.
+
+```sh
+node "$CONTROL" approve --config "$CONFIG" --issue "$ISSUE" --pr "$PR" \
+  --sha "$MERGED_SHA" --digest "$PACKAGE_DIGEST" \
+  --compatible-from "$RUNNING_SHA" --current-digest "$RUNNING_DIGEST"
+```
+
+The watcher retries pending work with backoff. With the watcher stopped,
+`process --issue "$ISSUE"` handles one task. Use `--config "$CONFIG"` with
+every action. The local `disable` switch prevents new work and activation.
+Review outstanding approvals before `enable`. Run `recover` to reconcile
+an interrupted handoff even when disabled. Keep the journal, approvals
+and backups private. Failed delivery of a release receipt can be retried
+without repeating the installation.
+
+### Validate a deployment
+
+Run `node --test --test-concurrency=1 scripts/local-release/*.test.mjs`
+in a disposable checkout. Use `exerciseUpdate` with a new, empty, private
+root, a copy of the previous package and the candidate. Run it again in
+another new root with `failStartup: true`. Both runs check the task,
+attachment, handoff and duplicate request. Use an external health probe
+to record the outage and compare it to a restart of the previous package.
+These drills never authorize a live upgrade.
