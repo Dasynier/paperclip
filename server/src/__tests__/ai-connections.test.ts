@@ -1891,6 +1891,35 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       }
     });
 
+    it("resumes automatic sync when the last paused local connection is enabled again", async () => {
+      const models = [{ id: "resumed-model" }];
+      const provider = createServer((_req, res) => res.end(JSON.stringify({ data: models })));
+      provider.listen(0, "127.0.0.1");
+      await once(provider, "listening");
+      const onError = vi.fn();
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+      try {
+        const { connectionId } = await saveEndpoint(`http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`);
+        const sync = JSON.stringify({ autoSync: true, enabledBy: owner });
+        await db.update(toolConnections).set({
+          enabled: false,
+          config: sql`jsonb_set(${toolConnections.config}, '{localModelSync}', ${sync}::jsonb)`,
+        }).where(eq(toolConnections.id, connectionId));
+        await registerLocalModelSync(db, coordinator).ready;
+        expect(coordinator.nextWakeAt()).toBeNull();
+        await toolAccessService(db).updateConnection(connectionId, { enabled: true });
+        await vi.waitFor(async () => {
+          const account = (await service.list(companyId, owner)).find(row => row.id === connectionId);
+          expect(account?.routing?.models).toEqual(models);
+        });
+        expect(onError).not.toHaveBeenCalled();
+        await (await board()).put(url(connectionId)).send({ autoSync: false }).expect(200);
+      } finally {
+        await coordinator.stop();
+        await new Promise<void>(resolve => provider.close(() => resolve()));
+      }
+    });
+
     it("rejects non-owners, other companies, non-local accounts and routing overrides", async () => {
       const baseUrl = "http://127.0.0.1:9000/v1";
       const { connectionId } = await saveEndpoint(baseUrl);
