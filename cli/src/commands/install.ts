@@ -100,7 +100,7 @@ export async function resolvePublishedVersion(spec: string, runCommand: CommandR
 
 export function resolveGitInstallRequest(options: InstallOptions): { repo: string; ref: string; pinned: boolean } | null {
   if (!options.ref && !options.repo) return null;
-  if (!options.ref) throw new Error("--repo requires --ref.");
+  if (!options.ref) throw new Error("--repo requires --ref. Use a full commit SHA to pin the installation.");
   if (options.canary || options.version) throw new Error("--ref cannot be combined with --canary or --version.");
   const repo = (options.repo ?? DEFAULT_GITHUB_REPO).trim();
   const ref = options.ref.trim();

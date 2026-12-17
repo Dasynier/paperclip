@@ -22,7 +22,21 @@ export function startTestProcessTree(command: string, args: string[], env: NodeJ
   async function alive(): Promise<boolean> {
     if (!child.pid) return false;
     if (!posix) return !exited;
-    const { stdout } = await execute("/bin/ps", ["-axo", "pgid=,stat="], { timeout: 2000, maxBuffer: 1024 * 1024 });
+    let stdout: string;
+    try {
+      ({ stdout } = await execute("/bin/ps", ["-axo", "pgid=,stat="], { timeout: 2000, maxBuffer: 1024 * 1024 }));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EACCES") throw error;
+      // Sandboxes can deny ps. Signal zero checks the whole group without
+      // delivering a signal, so a surviving descendant still delays shutdown.
+      try {
+        return process.kill(-child.pid, 0);
+      } catch (probeError) {
+        if ((probeError as NodeJS.ErrnoException).code === "ESRCH") return false;
+        throw probeError;
+      }
+    }
     return stdout.split("\n").some((line) => {
       const [group, state] = line.trim().split(/\s+/);
       return Number(group) === child.pid && state && !state.startsWith("Z");
