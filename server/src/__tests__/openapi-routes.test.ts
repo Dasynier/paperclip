@@ -705,6 +705,19 @@ describe("openapi routes", () => {
     expect(operation.responses["503"]).toBeDefined();
   });
 
+  it("documents local model updates as a board-only operation without credentials", () => {
+    const { spec } = loadSpecRoutes();
+    const update = spec.paths["/api/companies/{companyId}/ai-connections/{connectionId}/local-models"].put;
+    expect(update.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
+    const input = update.requestBody.content["application/json"].schema;
+    expect(Object.keys(input.properties).sort()).toEqual(["autoSync", "models", "refresh"]);
+    expect(input.additionalProperties).toBe(false);
+    const output = update.responses["200"].content["application/json"].schema;
+    expect(Object.keys(output.properties).sort()).toEqual(["autoSync", "error", "lastSyncedAt", "models"]);
+    expect(update.responses["409"]).toBeDefined();
+    expect(update.responses["422"]).toBeDefined();
+  });
+
   it("documents delegated pool management with revision-checked deletion", () => {
     const { spec } = loadSpecRoutes();
     const pools = spec.paths["/api/companies/{companyId}/ai-connection-pools"];

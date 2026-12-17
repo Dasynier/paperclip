@@ -45,6 +45,9 @@ import {
   agentObservabilityCaptureSchema,
   agentObservabilityDestinationSchema,
   aiConnectionPoolConfigSchema,
+  aiRoutingModelsSchema,
+  localModelSyncSchema,
+  updateLocalModelsSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
@@ -1564,6 +1567,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
+  "PUT /api/companies/{companyId}/ai-connections/{connectionId}/local-models",
 
   "GET /api/companies/{companyId}/project-repositories",
   "PUT /api/projects/{id}/repositories",
@@ -12468,6 +12472,19 @@ registerCurrentRoute({
   tags: ["ai-connections"],
   summary: "Inspect authorized pool members and fresh cached usage without probing",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "put",
+  path: "/api/companies/{companyId}/ai-connections/{connectionId}/local-models",
+  tags: ["ai-connections"],
+  summary: "Edit or refresh the models for a saved local endpoint",
+  description: "Requires a trusted local installation. Turn off automatic sync before editing the model list.",
+  body: updateLocalModelsSchema,
+  responses: {
+    200: r.ok(localModelSyncSchema.extend({ models: aiRoutingModelsSchema })),
+    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable,
+  },
 });
 
 registerCurrentRoute({
