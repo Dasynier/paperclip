@@ -117,7 +117,9 @@ describe("managed install commands", () => {
   it("supports fork overrides and classifies SHA refs as pinned", () => {
     expect(resolveGitInstallRequest({ ref: "feature/test", repo: "HenkDz/paperclip" })).toEqual({ repo: "HenkDz/paperclip", ref: "feature/test", pinned: false });
     expect(resolveGitInstallRequest({ ref: "abcdef1" })).toEqual({ repo: "paperclipai/paperclip", ref: "abcdef1", pinned: true });
-    expect(() => resolveGitInstallRequest({ repo: "HenkDz/paperclip" })).toThrow("requires --ref");
+    expect(() => resolveGitInstallRequest({ repo: "HenkDz/paperclip" })).toThrow(
+      "--repo requires --ref. Use a full commit SHA to pin the installation.",
+    );
   });
 
   it("requires explicit non-interactive consent before resolving git refs", async () => {

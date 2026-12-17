@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -209,6 +209,29 @@ test("nightly-only suites manifest excludes listed suites only in PR mode and re
     assert.equal(dbResult.status, 0, dbResult.stdout + dbResult.stderr);
     const dbCall = JSON.parse(readFileSync(receipt, "utf8").trim());
     assert.ok(dbCall.includes("--exclude") && dbCall.includes("src/client.test.ts"), `expected db nightly exclude in ${dbCall.join(" ")}`);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a runner without write access to /tmp keeps fixtures inside its private TMPDIR", { skip: process.platform === "win32" }, () => {
+  const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "private-vitest-")));
+  try {
+    const pnpm = path.join(directory, "pnpm");
+    const receipt = path.join(directory, "temp");
+    writeFileSync(pnpm, '#!/bin/sh\nprintf "%s" "$TMPDIR" > "$RECEIPT"\n', { mode: 0o700 });
+    const result = spawnSync(process.execPath, [
+      "--permission", "--allow-fs-read=*", "--allow-child-process", `--allow-fs-write=${directory}`,
+      script, "--mode", "general", "--group", "general-workspaces-a",
+    ], {
+      cwd: repoRoot, encoding: "utf8",
+      env: workflowEnv({
+        TMPDIR: directory, RECEIPT: receipt, PATH: `${directory}${path.delimiter}${process.env.PATH}`,
+        PAPERCLIP_CI_PROFILE: "false", PAPERCLIP_TEST_POSTGRES_SHARED: "0",
+      }),
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(path.dirname(path.dirname(readFileSync(receipt, "utf8"))), directory);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -455,13 +455,23 @@ function selectSerializedSuites(routeTests, shardIndex, shardCount) {
   return shardFiles.map((file) => byRepoPath.get(file));
 }
 
+function createTestRoot() {
+  const temp = os.tmpdir();
+  if (process.platform === "win32") return mkdtempSync(path.join(temp, "pv-"));
+  // Prefer short paths for Unix sockets. A sandbox may only allow its own TMPDIR.
+  try {
+    return mkdtempSync("/tmp/pv-");
+  } catch (error) {
+    if (temp === "/tmp" || !["EPERM", "EACCES", "EROFS", "ERR_ACCESS_DENIED"].includes(error.code)) throw error;
+    return mkdtempSync(path.join(temp, "pv-"));
+  }
+}
+
 function isolatedTestEnv() {
   invocationIndex += 1;
-  const tempRootParent = process.platform === "win32" ? os.tmpdir() : "/tmp";
   // Production workspace/security checks reject symlink aliases. In particular
   // /tmp is /private/tmp on macOS, so fixture roots must use the canonical path.
-  const testRoot = realpathSync(mkdtempSync(path.join(tempRootParent, "pv-")));
-  // Keep per-run paths compact so Unix socket fixtures stay under macOS path limits.
+  const testRoot = realpathSync(createTestRoot());
   const env = {
     ...process.env,
     NODE_ENV: "test",

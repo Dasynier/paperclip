@@ -5,7 +5,7 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport } from "./test-embedded-postgres.js";
 
 const previousAdmin = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
@@ -16,6 +16,20 @@ finally {
   if (previousAdmin !== undefined) process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdmin;
 }
 const execute = promisify(execFile);
+
+it.skipIf(process.platform === "win32")("preserves the child exit code when ps is denied", async () => {
+  vi.doMock("node:child_process", () => ({
+    spawn,
+    execFile: () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" }); },
+  }));
+  try {
+    const { startTestProcessTree } = await import("./test-process-tree.js");
+    const tree = startTestProcessTree(process.execPath, ["-e", "process.exit(17)"], process.env);
+    await expect(tree.wait()).resolves.toBe(17);
+  } finally {
+    vi.doUnmock("node:child_process");
+  }
+});
 
 it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test command's descendants before PostgreSQL on %s", async (signal) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-command-cancel-"));
@@ -47,7 +61,17 @@ it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test comm
     expect(fs.readFileSync(done, "utf8")).toBe("database available during child shutdown");
     expect(fs.readdirSync(directory).filter((name) => name.startsWith("paperclip-test-command-"))).toEqual([]);
     for (const pid of Object.values(descendants)) {
-      const result = await execute("/bin/ps", ["-p", String(pid), "-o", "stat="]).catch(() => ({ stdout: "" }));
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") continue;
+        throw error;
+      }
+      // Some hosts retain exited children as zombies until their parent reaps them.
+      const result = await execute("/bin/ps", ["-p", String(pid), "-o", "stat="]).catch((error) => {
+        if (error.code === 1 && !error.stderr?.trim()) return { stdout: "" };
+        throw error;
+      });
       expect(result.stdout.trim() === "" || result.stdout.trim().startsWith("Z"), `descendant ${pid} still running`).toBe(true);
     }
   } finally {
