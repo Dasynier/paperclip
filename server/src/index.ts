@@ -22,6 +22,7 @@ import { registerProviderTraceRetentionWork } from "./services/provider-trace-re
 import { registerToolConnectionContentDeletionWork } from "./services/tool-connection-content-deletion-work.js";
 import { registerGooglePendingRevocationWork } from "./services/google-pending-revocation-work.js";
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
+import { registerLocalModelSync } from "./services/local-model-sync.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
@@ -1465,6 +1466,11 @@ async function startServerWithDatabaseTeardown(
     () => !heartbeatSchedulerStopped && !isWarmStandby());
   trackHeartbeatSchedulerWork(googleTechnicalInformationWork.ready);
   server.on("close", googleTechnicalInformationWork.stop);
+  if (config.deploymentMode === "local_trusted") {
+    const localModels = registerLocalModelSync(db, deliveryWork);
+    trackHeartbeatSchedulerWork(localModels.ready);
+    server.on("close", () => { void localModels.stop(); });
+  }
   const executionSchedule = executionControlSchedule(db);
   const workspaceRecoveryRuntime = environmentRuntimeService(db, { pluginWorkerManager });
   const nativeRunnerEvidenceRetentionWorker = config.nativeHarnessBackupExpirationEnabled

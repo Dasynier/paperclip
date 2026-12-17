@@ -30,6 +30,8 @@ import { readAiConnectionConfigurationFailure } from "../services/ai-connection-
 import { aiConnectionService } from "../services/ai-connections.js";
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerLocalModelSync } from "../services/local-model-sync.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@paperclipai/adapter-codex-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -1804,6 +1806,139 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(installs).toEqual([expect.objectContaining({ targetType: "agent", targetId: agentId })]);
     await expect(service.save(companyId, "alice", { ...input, agentIds: [agentId], connectionId: saved.connectionId, routing: { ...reordered, baseUrl: "https://different.example/v1" } }, "rejected-credential")).rejects.toThrow("retain");
     expect(await service.credential(await service.select(selection))).toBe("new-gateway-credential");
+  });
+
+  describe("local endpoint models", () => {
+    const owner = "local-catalog-owner";
+    beforeAll(async () => {
+      await db.insert(companyMemberships).values({
+        companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member",
+      });
+    });
+
+    async function board(userId = owner, deploymentMode: "local_trusted" | "authenticated" = "local_trusted") {
+      const { errorHandler } = await import("../middleware/index.js");
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "local_implicit", userId, companyIds: [companyId], isInstanceAdmin: true };
+        next();
+      });
+      app.use("/api", aiConnectionRoutes(db, { deploymentMode }));
+      app.use(errorHandler);
+      return request(app);
+    }
+    const url = (id: string, company: string = companyId) => `/api/companies/${company}/ai-connections/${id}/local-models`;
+    const saveEndpoint = (baseUrl: string) => service.save(companyId, owner, {
+      provider: "openai", method: "api_key", ownership: "personal", name: "Local model catalog",
+      allAgents: false, agentIds: [agentId],
+      routing: { kind: "local", protocol: "responses", auth: "none", baseUrl, models: [{ id: "original" }] },
+    }, "");
+
+    it("syncs from the saved endpoint, retains the last good list on failure and supports manual edits after disabling sync", async () => {
+      const calls: string[] = [];
+      const models = [{ id: "fixture/model-a" }, { id: "fixture/model-b" }];
+      const updated = [{ id: "fixture/model-c" }];
+      const provider = createServer((req, res) => {
+        calls.push(`${req.method} ${req.url}`);
+        res.writeHead([2, 3].includes(calls.length) ? 503 : 200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: calls.length === 1 ? models : updated }));
+      });
+      provider.listen(0, "127.0.0.1");
+      await once(provider, "listening");
+      try {
+        const baseUrl = `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`;
+        const { connectionId, grantId } = await saveEndpoint(baseUrl);
+        const saved = async () => (await service.list(companyId, owner)).find(account => account.id === connectionId);
+        const client = await board();
+        const target = url(connectionId);
+        const enabled = await client.put(target).send({ autoSync: true }).expect(200);
+        expect(enabled.body).toMatchObject({ autoSync: true, models, lastSyncedAt: expect.any(String) });
+        const manual = [{ id: "custom/model" }];
+        await client.put(target).send({ models: manual }).expect(409);
+        await client.put(target).send({ refresh: true }).expect(422);
+        expect(await saved()).toMatchObject({
+          grantId, routing: { kind: "local", protocol: "responses", auth: "none", baseUrl, models },
+          localModelSync: { autoSync: true, lastSyncedAt: enabled.body.lastSyncedAt },
+        });
+        // Restart the worker with a persisted, overdue sync without waiting on a real clock.
+        await db.update(toolConnections).set({
+          config: sql`jsonb_set(${toolConnections.config}, '{localModelSync,lastSyncedAt}', '"2000-01-01T00:00:00.000Z"'::jsonb)`,
+        }).where(eq(toolConnections.id, connectionId));
+        const startWorker = async () => {
+          const onError = vi.fn();
+          const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+          try {
+            await registerLocalModelSync(db, coordinator).ready;
+            expect(onError).not.toHaveBeenCalled();
+            return coordinator.nextWakeAt();
+          } finally {
+            await coordinator.stop();
+          }
+        };
+        expect(await startWorker()).toBeGreaterThan(Date.now());
+        expect(await saved()).toMatchObject({ routing: { models }, localModelSync: { autoSync: true, error: expect.stringContaining("503") } });
+        expect(await startWorker()).toBeGreaterThan(Date.now());
+        expect(await saved()).toMatchObject({ grantId, routing: { models: updated }, localModelSync: { autoSync: true } });
+        expect((await saved())?.localModelSync?.error).toBeUndefined();
+        await client.put(target).send({ autoSync: false }).expect(200);
+        await client.put(target).send({ models: manual }).expect(200);
+        expect(await saved()).toMatchObject({ grantId, routing: { baseUrl, models: manual }, localModelSync: { autoSync: false } });
+        expect(await startWorker()).toBeNull();
+        expect(calls).toEqual(Array(4).fill("GET /v1/models"));
+      } finally {
+        await new Promise<void>(resolve => provider.close(() => resolve()));
+      }
+    });
+
+    it("resumes automatic sync when the last paused local connection is enabled again", async () => {
+      const models = [{ id: "resumed-model" }];
+      const provider = createServer((_req, res) => res.end(JSON.stringify({ data: models })));
+      provider.listen(0, "127.0.0.1");
+      await once(provider, "listening");
+      const onError = vi.fn();
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+      try {
+        const { connectionId } = await saveEndpoint(`http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`);
+        const sync = JSON.stringify({ autoSync: true, enabledBy: owner });
+        await db.update(toolConnections).set({
+          enabled: false,
+          config: sql`jsonb_set(${toolConnections.config}, '{localModelSync}', ${sync}::jsonb)`,
+        }).where(eq(toolConnections.id, connectionId));
+        await registerLocalModelSync(db, coordinator).ready;
+        expect(coordinator.nextWakeAt()).toBeNull();
+        await toolAccessService(db).updateConnection(connectionId, { enabled: true });
+        await vi.waitFor(async () => {
+          const account = (await service.list(companyId, owner)).find(row => row.id === connectionId);
+          expect(account?.routing?.models).toEqual(models);
+        });
+        expect(onError).not.toHaveBeenCalled();
+        await (await board()).put(url(connectionId)).send({ autoSync: false }).expect(200);
+      } finally {
+        await coordinator.stop();
+        await new Promise<void>(resolve => provider.close(() => resolve()));
+      }
+    });
+
+    it("rejects non-owners, other companies, non-local accounts and routing overrides", async () => {
+      const baseUrl = "http://127.0.0.1:9000/v1";
+      const { connectionId } = await saveEndpoint(baseUrl);
+      const other = await create(owner, "Non-local model catalog");
+      const client = await board();
+      const target = url(connectionId);
+      const edit = { models: [{ id: "replacement" }] };
+      await client.put(target).send({ ...edit, baseUrl: "http://localhost:9001/v1" }).expect(400);
+      await client.put(target).send({ ...edit, auth: "bearer" }).expect(400);
+      await client.put(target).send({ models: [...edit.models, ...edit.models] }).expect(400);
+      const hosted = await board(owner, "authenticated");
+      await hosted.put(target).send(edit).expect(403);
+      const nonOwner = await board("bob");
+      expect((await nonOwner.put(target).send(edit)).status).toBeOneOf([403, 404]);
+      expect((await client.put(url(connectionId, otherCompanyId)).send(edit)).status).toBeOneOf([403, 404]);
+      expect((await client.put(url(other.connectionId)).send(edit)).status).toBeOneOf([403, 422]);
+      const saved = (await service.list(companyId, owner)).find(account => account.id === connectionId);
+      expect(saved?.routing).toMatchObject({ baseUrl, auth: "none", models: [{ id: "original" }] });
+    });
   });
 
   it("saves no-auth endpoints without a secret and refuses protocol mismatches", async () => {

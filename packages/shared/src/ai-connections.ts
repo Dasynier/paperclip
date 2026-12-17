@@ -203,6 +203,8 @@ export type AiConnectionResolution =
   | { ok: false; reason: AiConnectionUnavailableReason; message: string };
 
 export interface AiManagedConnectionSummary {
+  localModelSync?: import("./ai-provider-routing.js").LocalModelSync;
+  canManageLocalModels?: boolean;
   id: string;
   grantId: string;
   companyId: string;
