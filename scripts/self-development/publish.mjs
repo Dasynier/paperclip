@@ -52,7 +52,13 @@ function credentialLiteral(text, file) {
       if (/\.json$/i.test(file)) return true;
     }
   }
-  const fields = /(?:^[ \t]*|[{,;(][ \t]*|[ \t](?!["']))["']?([a-z_][\w.-]*)["']?[ \t]*[:=]\s*(?:(["'`])([^\r\n"'`]+)\2|([^\s,;{}"'`]+))/gim;
+  const headers = /\bauthorization["']?\s*[:=]\s*(?:Bearer|Basic)[ \t]+([^\s"'`\\]+)/gi;
+  for (const [, value] of text.matchAll(headers)) {
+    if (!source || !/^\$\{[a-z_$][\w.$]*\}$/i.test(value)) return true;
+  }
+  // A preceding label can contain the next assignment. Do not consume it
+  // while testing the label, or the second field escapes inspection.
+  const fields = /(?=(?:^[ \t]*|[{,;(:=][ \t]*|[ \t](?!["']))["']?([a-z_][\w.-]*)["']?[ \t]*[:=]\s*(?:(["'`])([^\r\n"'`]+)\2|([^\s,;{}"'`]+)))/gim;
   for (const [, name, quote, literal, raw] of text.matchAll(fields)) {
     const key = normalize(name);
     if (!dataKey(key)) continue;

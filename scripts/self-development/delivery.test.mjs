@@ -184,6 +184,8 @@ test("a clean commit and its evidence travel as an incremental bundle", async t 
   assert.equal(run("init").status, 0);
   writeFileSync(join(workspace, "exit"), "0");
   writeFileSync(join(workspace, file), readFileSync(import.meta.filename));
+  const dynamic = ["Authorization", "Bearer " + "${token}"].join(": ");
+  writeFileSync(join(workspace, "header.ts"), "const header = `" + dynamic + "`;");
   const head = commit(workspace);
   const result = run("verify");
   assert.equal(result.status, 0, result.stderr);
@@ -196,6 +198,15 @@ test("a clean commit and its evidence travel as an incremental bundle", async t 
     gitleaks: scan, evidence: join(root, "receipt.json") };
   importTask(bare, outbound);
   scanOutgoing(bare, outbound, "Public description");
+  for (const key of ["auth", "key", "token", "cookie"]) {
+    const value = "demo".repeat(3);
+    assert.throws(() => scanOutgoing(bare, outbound, "Example: " + key + "=" + value), /private/);
+    assert.throws(() => scanOutgoing(bare, outbound, "Example: " + key + ": " + value), /private/);
+  }
+  for (const scheme of ["Bearer", "Basic"]) {
+    const header = ["Authorization", scheme + " " + "demo".repeat(3)].join(": ");
+    assert.throws(() => scanOutgoing(bare, outbound, header), /private/);
+  }
   assert.throws(() => scanOutgoing(bare, outbound, "See refs/heads/codex/worker-scratch"), /private/);
   assert.throws(() => scanOutgoing(bare, outbound, "Private issue " + options.issue), /private/);
   assert.throws(() => scanOutgoing(bare, { ...outbound, gitleaks: join(root, "missing") }, "test"), /scan/);
