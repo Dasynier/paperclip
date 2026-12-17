@@ -153,9 +153,15 @@ Every run builds the server dependency graph, UI and CLI sequentially.
 Tool changes check JavaScript syntax and CLI types, run the standalone Node
 suites and exercise the installer and worktree tests. Model changes check
 shared, server, UI and CLI types, verify SDK pins and run six focused
-server and UI suites, including OpenAPI coverage. Other changes also require a fresh `pnpm verify --base
-<base> --no-cache` pass. A request for broader coverage (exit 2) blocks
-qualification until the scope is covered explicitly.
+server and UI suites, including OpenAPI coverage.
+
+Changes to the stable Vitest launcher, its two launcher suites, the test
+process tree or its PostgreSQL command suite trigger tool checks, all five
+package type checks, both launcher suites and the database shutdown tests.
+The hosted PR workflow still covers the wider impact of test infrastructure
+changes. Any additional path outside these scopes requires a fresh
+`pnpm verify --base <base> --no-cache` pass. Exit 2 blocks qualification
+until the scope is covered explicitly.
 
 The host checks the repository, PR or branch and checkout before and after
 execution. It posts pending and final commit statuses under
