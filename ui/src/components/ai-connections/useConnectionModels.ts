@@ -4,6 +4,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
+import { useLocalModelUpdate } from "./useLocalModelUpdate";
 
 export function useConnectionModelsState(
   companyId: string | null | undefined,
@@ -21,6 +22,7 @@ export function useConnectionModelsState(
       : c.id === binding?.connectionId && c.grantId === binding?.grantId,
   );
   const routing = connection?.routing;
+  const local = useLocalModelUpdate(connection);
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
   const discover = openRouter && !routing?.models.length;
   // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
@@ -46,9 +48,11 @@ export function useConnectionModelsState(
           label: m.label ?? m.id,
         })),
         isLoading: discover && (catalog.isLoading || catalogView.kind === "reconnecting"),
-        error: discover && catalogView.kind === "error" ? catalog.error : null,
-        refreshing: discover && catalog.isFetching,
-        refreshModels: discover ? async () => { await catalog.refetch(); } : undefined,
+        error: discover && catalogView.kind === "error" ? catalog.error : local.error,
+        refreshing: discover ? catalog.isFetching : local.update.isPending,
+        refreshModels: discover ? async () => { await catalog.refetch(); }
+          : local.canManage ? () => local.update.mutate({ refresh: true }) : undefined,
+        localSettings: local.canManage && connection ? `/apps/${connection.id}/permissions` : undefined,
         resolveModel: (model: string) =>
           aiRoutingModel(effectiveRouting, harness, model),
       }

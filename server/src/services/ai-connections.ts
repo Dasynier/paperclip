@@ -29,6 +29,7 @@ import {
   aiConnectionCatalogSlug,
   getAppStoreDefinition,
   aiConnectionMetadataSchema,
+  localModelSyncSchema,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
   supportsAiConnectionUsage,
@@ -151,6 +152,9 @@ export function aiConnectionService(db: Db) {
           grantId: grant.id,
           companyId,
           ...metadata.data,
+          ...(metadata.data.routing?.kind === "local" ? {
+            localModelSync: localModelSyncSchema.safeParse(connection.config.localModelSync).data ?? { autoSync: false },
+          } : {}),
           usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
@@ -720,6 +724,8 @@ export function aiConnectionService(db: Db) {
           throw forbidden("Login target mismatch");
       }
       if (reconnect) {
+        if (routing?.kind === "local" && reconnect.connection.config.localModelSync)
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.localModelSync, companyId);
         const [current] = await tx
           .select()
           .from(connectionGrants)
@@ -842,7 +848,7 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: { ...reconnect.connection.config, aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic" },
+            config: sql`jsonb_set(${toolConnections.config}, '{aiIsolatedSubscription}', to_jsonb(${input.method === "subscription" && input.provider !== "anthropic"}::boolean))`,
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -1284,5 +1290,5 @@ export function aiConnectionService(db: Db) {
       return [{ ...row, summary }];
     });
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, membership, markAuthenticationFailed };
+  return { list, readableAccount, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, membership, markAuthenticationFailed };
 }

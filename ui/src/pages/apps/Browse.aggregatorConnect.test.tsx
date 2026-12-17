@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getConnectableAppDefinition, type ToolConnection } from "@paperclipai/shared";
+import { getConnectableAppDefinition, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -13,6 +13,7 @@ import { Browse } from "./Browse";
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const fixtures = vi.hoisted(() => ({
+  applications: [] as ToolApplication[],
   connections: [] as ToolConnection[],
 }));
 
@@ -53,10 +54,21 @@ vi.mock("@/hooks/useTailscaleConnections", () => ({
   useTailscaleConnections: () => ({ canManage: false, data: [] }),
 }));
 
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: {
+    list: vi.fn(async () => ({
+      currentUserId: "user-1",
+      connections: ["active", "archived", "disabled", "revoked"].map(id => ({
+        id, companyId: "company-1", routing: { kind: "local" }, status: id === "revoked" ? "revoked" : "connected",
+      })),
+    })),
+  },
+}));
+
 vi.mock("@/api/tools", () => ({
   toolsApi: {
-    listGallery: vi.fn(async () => ({ apps: [getConnectableAppDefinition("slack")!] })),
-    listApplications: vi.fn(async () => ({ applications: [] })),
+    listGallery: vi.fn(async () => ({ apps: [getConnectableAppDefinition("slack")!, getConnectableAppDefinition("local")!] })),
+    listApplications: vi.fn(async () => ({ applications: fixtures.applications })),
     listConnections: vi.fn(async () => ({ connections: fixtures.connections })),
     listAggregatorApps: vi.fn(async () => ({
       apps: [],
@@ -121,6 +133,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  fixtures.applications = [];
   fixtures.connections = [];
   host = document.createElement("div");
   document.body.append(host);
@@ -151,6 +164,7 @@ async function renderBrowseAt(url: string) {
                   <Route path="/:companyPrefix/apps" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/plugin/:pluginKey" element={<Browse />} />
                   <Route path="/:companyPrefix/apps/connect" element={<ConnectDestination />} />
+                  <Route path="/:companyPrefix/apps/:connectionId/permissions" element={<ConnectDestination />} />
                 </Routes>
               </BrowserRouter>
             </TooltipProvider>
@@ -285,4 +299,36 @@ describe("Browse aggregator connect dialog navigation", () => {
       "/PAP/apps/plugin/aggregator%3Aslack",
     );
   });
+});
+
+it("keeps a working local AI account manageable after its parent app is archived", async () => {
+  fixtures.applications = [{
+    id: "app-local", applicationKey: "app-gallery:local", companyId: "company-1",
+    name: "Local endpoint", status: "archived", type: "mcp_http",
+  } as ToolApplication];
+  const active: ToolConnection = {
+    id: "active", uid: "local", applicationId: "app-local", companyId: "company-1", name: "Magpie",
+    connectionKind: "managed", ownership: "customer", authKind: "api_key", credentialSource: "paperclip_vault",
+    transportConfig: {}, credentialSecretRefs: [], healthCheckedAt: null, lastError: null,
+    createdByAgentId: null, createdByUserId: "user-1", createdAt: new Date(), updatedAt: new Date(),
+    status: "active", enabled: true, healthStatus: "ok", credentialPolicy: "shared",
+    transport: "runtime_auth", connectionPurpose: "ai",
+    config: { ai: { provider: "openai", method: "api_key", routing: {
+      kind: "local", protocol: "responses", auth: "none", baseUrl: "http://localhost:3425/v1", models: [],
+    } } },
+  };
+  fixtures.connections = [
+    active,
+    { ...active, id: "archived", name: "Old account", status: "archived" },
+    { ...active, id: "disabled", name: "Disabled account", enabled: false },
+    { ...active, id: "revoked", name: "Revoked account", healthStatus: "missing_secret" },
+    { ...active, id: "hidden", name: "Hidden account" },
+  ];
+  await renderBrowseAt("/PAP/apps?source=installed");
+  await vi.waitFor(() => expect(findButton("Local endpoint")).toBeDefined());
+  await act(async () => { findButton("Local endpoint")!.click(); });
+  await vi.waitFor(() => expect(findButton("Magpie settings")).toBeDefined());
+  expect(host.textContent).not.toMatch(/Old account|Disabled account|Revoked account|Hidden account/);
+  await act(async () => { findButton("Magpie settings")!.click(); });
+  expect(window.location.pathname).toBe("/PAP/apps/active/permissions");
 });

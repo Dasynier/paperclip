@@ -685,11 +685,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         connection.connectionPurpose !== "channel",
     );
     const pendingOnlyApplicationIds = pendingFirstSignInOnlyApplicationIds(connectionsQuery.data?.connections ?? []);
-    const activeApplications = (
+    const connectedLocalIds = new Set(aiDefaults.data?.connections.filter(account =>
+      account.companyId === selectedCompanyId && account.routing?.kind === "local" && account.status === "connected",
+    ).map(account => account.id));
+    const applications = (
       applicationsQuery.data?.applications ?? []
     ).filter(
       (application) =>
-        application.status !== "archived" &&
         !pendingOnlyApplicationIds.has(application.id) &&
         application.type !== "chat" &&
         application.metadata?.purpose !== "channel",
@@ -784,12 +786,18 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     }
 
     const customRows: ConnectorRowModel[] = [];
-    for (const application of activeApplications) {
+    for (const application of applications) {
       const applicationSlug = appApplicationSourceSlug(application);
-      const savedAppConnections =
-        connectionsByApplicationId.get(application.id) ?? [];
-      if (applicationSlug === "gateway" && savedAppConnections.length === 0) continue;
-      let appConnections = savedAppConnections;
+      let appConnections = connectionsByApplicationId.get(application.id) ?? [];
+      // An older local endpoint may still have live accounts under an archived
+      // app. Only surface active connections with a visible, connected AI grant.
+      if (application.status === "archived") {
+        if (applicationSlug !== "local") continue;
+        appConnections = appConnections.filter(connection => connection.connectionPurpose === "ai" &&
+          connection.status === "active" && connection.enabled && connectedLocalIds.has(connection.id));
+        if (!appConnections.length) continue;
+      }
+      if (applicationSlug === "gateway" && appConnections.length === 0) continue;
       // One legacy gateway application may contain several API formats. Group
       // each saved AI account by its actual routing, not the old application slug.
       const ungroupedCount = appConnections.length;
@@ -974,6 +982,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           left.key.localeCompare(right.key),
       );
   }, [
+    aiDefaults.data,
+    selectedCompanyId,
     applicationsQuery.data,
     chatEndpointsQuery.data,
     chatConnectorsEnabled,

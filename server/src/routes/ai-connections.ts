@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import {
   createAiConnectionSchema,
+  updateLocalModelsSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
@@ -37,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { updateLocalModels } from "../services/local-model-sync.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -249,8 +251,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
       operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
     }, { mutation: false, readContext: context })).allowed : undefined;
+    const canManageConnections = await canManageAiConnections(db, req, companyId);
     const connections = accounts.map(account => ({
       ...account,
+      ...(account.routing?.kind === "local" ? {
+        canManageLocalModels: options.deploymentMode === "local_trusted" && req.actor.type === "board" && !viewer &&
+          (account.ownership === "personal" ? account.ownerUserId === currentUserId : canManageConnections),
+      } : {}),
       ...(personalDefaultCapability === undefined ? {} : {
         canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
       }),
@@ -258,10 +265,29 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     res.json({
       currentUserId,
       pools: await filterConnectionManagementRows(db, req, "connections:read", await pools.selectable(companyId, currentUserId), pool => ({ connectionId: pool.id })),
-      canManageConnections: await canManageAiConnections(db, req, companyId),
+      canManageConnections,
       connections,
     } satisfies AiConnectionList);
   });
+  router.put(
+    "/companies/:companyId/ai-connections/:connectionId/local-models",
+    managementGuard("connections:configure", "PUT /companies/:companyId/ai-connections/:connectionId/local-models", { personal: true }),
+    validate(updateLocalModelsSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoard(req);
+      assertCompanyAccess(req, companyId);
+      if (options.deploymentMode !== "local_trusted") throw forbidden("Model sync requires a trusted local installation.");
+      if (req.actor.memberships?.some(m => m.companyId === companyId && m.membershipRole === "viewer"))
+        throw forbidden("Viewers cannot update local models.");
+      const connectionId = z.string().uuid().safeParse(req.params.connectionId);
+      if (!connectionId.success) throw unprocessable("Invalid connection ID");
+      res.json(await updateLocalModels(db, companyId, connectionId.data, {
+        userId: getActorInfo(req).actorId, manager: await canManageAiConnections(db, req, companyId),
+        context: connectionRequestContext(req),
+      }, req.body));
+    },
+  );
   router.get(
     "/companies/:companyId/ai-connections/:connectionId/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/usage", { personal: true }),
     async (req, res) => {

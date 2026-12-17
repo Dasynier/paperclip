@@ -1,5 +1,30 @@
 import { z } from "zod";
 
+export const aiRoutingModelsSchema = z.array(z.object({
+  id: z.string().trim().min(1).max(256),
+  label: z.string().trim().max(160).optional(),
+}).strict()).max(200);
+
+// Sync state is stored separately from the execution route, which older runners also read.
+export const localModelSyncSchema = z.object({
+  autoSync: z.boolean(),
+  lastSyncedAt: z.string().datetime().optional(),
+  error: z.string().max(320).optional(),
+});
+export type LocalModelSync = z.infer<typeof localModelSyncSchema>;
+export type LocalModelResult = LocalModelSync & { models: z.infer<typeof aiRoutingModelsSchema> };
+export const updateLocalModelsSchema = z.object({
+  autoSync: z.boolean().optional(),
+  refresh: z.literal(true).optional(),
+  models: aiRoutingModelsSchema.optional(),
+}).strict().refine(
+  value => value.models !== undefined
+    ? !value.refresh && !value.autoSync && new Set(value.models.map(model => model.id)).size === value.models.length
+    : value.autoSync !== undefined || value.refresh,
+  "Choose a refresh, an automatic sync setting, or a list of unique model IDs.",
+);
+export type UpdateLocalModels = z.infer<typeof updateLocalModelsSchema>;
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
@@ -13,17 +38,7 @@ export const aiProviderRoutingSchema = z
       .string()
       .regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/)
       .optional(),
-    models: z
-      .array(
-        z
-          .object({
-            id: z.string().trim().min(1).max(256),
-            label: z.string().trim().max(160).optional(),
-          })
-          .strict(),
-      )
-      .max(200)
-      .default([]),
+    models: aiRoutingModelsSchema.default([]),
   })
   .strict()
   .superRefine((route, ctx) => {

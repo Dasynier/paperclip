@@ -5,6 +5,34 @@ summary: Remove a connection or one of its grants, cancel a first sign-in, read 
 
 Removing a connection or a grant always completes in Paperclip. The response says what happened at the provider when Paperclip can ask the provider to end access.
 
+## Manage a local endpoint’s model list
+
+```
+PUT /api/companies/{companyId}/ai-connections/{connectionId}/local-models
+```
+
+In a `local_trusted` installation, a board user who owns a personal connection
+or manages an accessible shared connection can change its list of model IDs.
+Open **Plugins → Installed → Local endpoint → Settings → Local models** or use
+**Manage local models** in the agent’s Runtime settings.
+
+| Request body | Effect |
+| --- | --- |
+| `{"autoSync":true}` | Fetch models now and check every five minutes while the server is running. |
+| `{"refresh":true}` | Fetch models once without changing the sync setting. |
+| `{"autoSync":false}` | Keep the current list and stop scheduled checks. |
+| `{"models":[{"id":"provider/model"}]}` | Replace the list while sync is off. Up to 200 unique IDs are allowed. |
+
+The server appends `/models` to the saved loopback base URL, uses the existing
+credential, and expects an OpenAI-compatible `data` array. The endpoint must be
+reachable on the Paperclip server’s own machine. Redirects, failed requests,
+empty lists and incomplete pages leave the last successful list in place.
+The response includes `models`, `autoSync`, and, when available, `lastSyncedAt`.
+The timestamp records the last explicit refresh or automatic catalog update.
+An automatic check that finds no changes skips the write. A failed background
+check sets `localModelSync.error` in the AI connections list until recovery.
+Model selection on the agent stays unchanged.
+
 ## List Connections
 
 ```
