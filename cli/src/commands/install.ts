@@ -21,6 +21,9 @@ import {
   type InstallChannel,
   type InstallRecord,
 } from "../install-store.js";
+import { buildGitWorkspace, gitArchiveUrl, smokePayload } from "./install-git.js";
+
+export { resolveGitInstallWorkspacePackages, smokePayload } from "./install-git.js";
 
 const execFileAsync = promisify(execFile);
 export const PUBLIC_NPM_REGISTRY = "https://registry.npmjs.org";
@@ -34,8 +37,6 @@ export type CommandRunner = (
   args: string[],
   options?: Parameters<typeof execFileAsync>[2],
 ) => Promise<{ stdout: string; stderr: string }>;
-
-type ReleasePackageEntry = { dir: string; name: string };
 
 export async function runCommandWithDiagnostics(
   file: string,
@@ -51,37 +52,6 @@ export async function runCommandWithDiagnostics(
     if (!stderr || (error instanceof Error && error.message.includes(stderr))) throw error;
     throw new Error(`${error instanceof Error ? error.message : String(error)}\n${stderr}`, { cause: error });
   }
-}
-
-export function resolveGitInstallWorkspacePackages(checkoutPath: string): ReleasePackageEntry[] {
-  const manifestPath = path.join(checkoutPath, "scripts", "release-package-manifest.json");
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as ReleasePackageEntry[];
-  const packageByName = new Map(manifest.map((entry) => [entry.name, entry]));
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  const ordered: ReleasePackageEntry[] = [];
-
-  const visit = (packageName: string): void => {
-    if (visited.has(packageName)) return;
-    if (visiting.has(packageName)) throw new Error(`Circular workspace dependency while staging ${packageName}.`);
-    const entry = packageByName.get(packageName);
-    if (!entry) throw new Error(`Git install cannot stage workspace dependency ${packageName}; it is missing from scripts/release-package-manifest.json.`);
-    visiting.add(packageName);
-    const packageJson = JSON.parse(fs.readFileSync(path.join(checkoutPath, entry.dir, "package.json"), "utf8")) as Record<string, unknown>;
-    for (const section of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
-      const dependencies = packageJson[section];
-      if (!dependencies || typeof dependencies !== "object") continue;
-      for (const dependencyName of Object.keys(dependencies)) {
-        if (dependencyName.startsWith("@paperclipai/")) visit(dependencyName);
-      }
-    }
-    visiting.delete(packageName);
-    visited.add(packageName);
-    ordered.push(entry);
-  };
-
-  visit("@paperclipai/server");
-  return ordered;
 }
 
 export function assertSupportedNodeVersion(): void {
@@ -167,20 +137,6 @@ export async function resolveGitHubRef(repo: string, ref: string, runCommand: Co
   return sha.toLowerCase();
 }
 
-function payloadEntrypoint(payloadPath: string): string {
-  return path.join(payloadPath, "node_modules", "paperclipai", "dist", "index.js");
-}
-
-export async function smokePayload(payloadPath: string, expectedVersion: string, runCommand: CommandRunner): Promise<void> {
-  const entrypoint = payloadEntrypoint(payloadPath);
-  if (!fs.existsSync(entrypoint)) throw new Error(`Installed package is missing its CLI entrypoint: ${entrypoint}`);
-  const result = await runCommand(process.execPath, [entrypoint, "--version"], { maxBuffer: 1024 * 1024 });
-  const reportedVersion = result.stdout.trim().split(/\s+/)[0];
-  if (reportedVersion !== expectedVersion) {
-    throw new Error(`Installed CLI smoke check reported ${reportedVersion || "no version"}; expected ${expectedVersion}.`);
-  }
-}
-
 export async function installNpmPayload(
   version: string,
   runCommand: CommandRunner,
@@ -236,8 +192,8 @@ export async function installNpmPayload(
   }
 }
 
-function gitBuildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...extra };
+function gitBuildEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
   // Source builds need devDependencies (esbuild, typescript); ambient NODE_ENV=production
   // makes pnpm/npm omit them, so the checkout build must not inherit it.
   delete env.NODE_ENV;
@@ -267,44 +223,14 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
   const stagedPayload = path.join(stagingRoot, "payload");
   fs.rmSync(stagingRoot, { recursive: true, force: true });
   fs.mkdirSync(checkoutPath, { recursive: true, mode: 0o700 });
-  // Workspace build scripts invoke bare `pnpm`; on a machine where pnpm exists only
-  // through corepack, nothing puts it on PATH, so provision a shim into the staging dir.
-  const pnpmShimDir = path.join(stagingRoot, "pnpm-bin");
-  fs.mkdirSync(pnpmShimDir, { recursive: true, mode: 0o700 });
-  const buildEnv = (extra: NodeJS.ProcessEnv = {}) =>
-    gitBuildEnv({ PATH: [pnpmShimDir, process.env.PATH].filter(Boolean).join(path.delimiter), ...extra });
   try {
-    await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `https://codeload.github.com/${repo}/tar.gz/${sha}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
+    await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, gitArchiveUrl(repo, sha)], runCommand, { maxBuffer: 4 * 1024 * 1024 });
     await runCommand("tar", ["-xzf", archivePath, "--strip-components=1", "-C", checkoutPath], { maxBuffer: 4 * 1024 * 1024 });
-    await runCommand("corepack", ["enable", "pnpm", "--install-directory", pnpmShimDir], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 4 * 1024 * 1024 });
-    await runCommand("corepack", ["pnpm", "install", "--frozen-lockfile"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-    await runCommand("bash", ["scripts/build-npm.sh", "--skip-checks", "--skip-typecheck"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-    await runCommand("corepack", ["pnpm", "-r", "--filter", "@paperclipai/server...", "--if-present", "run", "build"], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-    const metadata = JSON.parse(fs.readFileSync(path.join(checkoutPath, "cli", "package.json"), "utf8")) as { version: string };
-    const workspacePackages = resolveGitInstallWorkspacePackages(checkoutPath);
-    for (const [index, workspacePackage] of workspacePackages.entries()) {
-      const packageDir = path.join(checkoutPath, workspacePackage.dir);
-      const packageJson = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as { bundleDependencies?: string[]; bundledDependencies?: string[] };
-      const bundledDependencies = packageJson.bundleDependencies ?? packageJson.bundledDependencies ?? [];
-      if (bundledDependencies.length > 0) {
-        const stagedPackage = path.join(stagingRoot, `workspace-package-${index}`);
-        await runCommand(process.execPath, [path.join(checkoutPath, "scripts", "prepare-bundled-package.mjs"), packageDir, stagedPackage], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 32 * 1024 * 1024 });
-        await runCommand("npm", ["pack", stagedPackage, "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
-      } else {
-        await runCommand("corepack", ["pnpm", "--dir", workspacePackage.dir, "pack", "--pack-destination", stagingRoot], { cwd: checkoutPath, env: buildEnv({ PAPERCLIP_RELEASE_REUSE_UI_DIST: "1" }), maxBuffer: 32 * 1024 * 1024 });
-      }
-    }
-    await runCommand("npm", ["pack", "--pack-destination", stagingRoot], { cwd: path.join(checkoutPath, "cli"), env: buildEnv(), maxBuffer: 16 * 1024 * 1024 });
-    const tarballs = fs.readdirSync(stagingRoot).filter((entry) => entry.endsWith(".tgz"));
-    const cliTarball = tarballs.find((entry) => entry === `paperclipai-${metadata.version}.tgz`);
-    const workspaceTarballs = tarballs.filter((entry) => entry !== cliTarball);
-    if (!cliTarball || workspaceTarballs.length !== workspacePackages.length) {
-      throw new Error(`Git install packaging produced ${workspaceTarballs.length} workspace tarballs; expected ${workspacePackages.length}.`);
-    }
-    await runCommand("npm", ["install", "--prefix", stagedPayload, path.join(stagingRoot, cliTarball), ...workspaceTarballs.map((entry) => path.join(stagingRoot, entry)), "--no-audit", "--no-fund"], { cwd: stagingRoot, maxBuffer: 32 * 1024 * 1024 });
-    await smokePayload(stagedPayload, metadata.version, runCommand);
+    const { version, tarballs } = await buildGitWorkspace(stagingRoot, runCommand, gitBuildEnv(), sha);
+    await runCommand("npm", ["install", "--prefix", stagedPayload, ...tarballs, "--no-audit", "--no-fund"], { cwd: stagingRoot, maxBuffer: 32 * 1024 * 1024 });
+    await smokePayload(stagedPayload, version, runCommand);
     fs.renameSync(stagedPayload, payloadPath);
-    return { payloadPath, reused: false, version: metadata.version };
+    return { payloadPath, reused: false, version };
   } finally { fs.rmSync(stagingRoot, { recursive: true, force: true }); }
 }
 
