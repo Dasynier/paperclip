@@ -33,7 +33,9 @@ export function startTestProcessTree(command: string, args: string[], env: NodeJ
       try {
         return process.kill(-child.pid, 0);
       } catch (probeError) {
-        if ((probeError as NodeJS.ErrnoException).code === "ESRCH") return false;
+        const probeCode = (probeError as NodeJS.ErrnoException).code;
+        if (probeCode === "ESRCH") return false;
+        if (probeCode === "EPERM" || probeCode === "EACCES") return true;
         throw probeError;
       }
     }
