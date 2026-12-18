@@ -6,7 +6,7 @@ on:
     branches: [local-stable]
     types: [opened, synchronize, reopened]
   push:
-    branches: [local-stable, codex/local-stable-actions]
+    branches: [local-stable]
 
 permissions:
   contents: read
