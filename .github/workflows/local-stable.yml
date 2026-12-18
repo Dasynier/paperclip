@@ -6,7 +6,7 @@ on:
     branches: [local-stable]
     types: [opened, synchronize, reopened]
   push:
-    branches: [local-stable]
+    branches: [local-stable, codex/local-stable-actions]
 
 permissions:
   contents: read
@@ -22,17 +22,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - &node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.24.0
           package-manager-cache: false
       - &pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
           version: 9.15.4
       - run: pnpm install --frozen-lockfile
