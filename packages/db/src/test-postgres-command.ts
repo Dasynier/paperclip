@@ -10,7 +10,7 @@ if (args[0] === "--") args.shift();
 const command = args.shift() ?? process.execPath;
 if (command === process.execPath && args.length === 0) args.push(path.resolve("scripts/run-vitest-stable.mjs"));
 
-let server: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+let cleanup: (() => Promise<void>) | undefined;
 try {
   const env = { ...process.env };
   let adminUrl = testPostgresAdminUrl();
@@ -19,7 +19,9 @@ try {
     // Shared multi-worker test server: raise max_connections above Postgres's
     // default 100 so 7-8 parallel Vitest fork workers (each with main + private
     // pools) never exhaust backend slots on 8-core runners or dev workstations.
-    server = await startEmbeddedPostgresTestDatabase("paperclip-test-command-", { maxConnections: 300 });
+    const server = await startEmbeddedPostgresTestDatabase("paperclip-test-command-", { maxConnections: 300 });
+    let cleaning: Promise<void> | undefined;
+    cleanup = () => cleaning ??= server.cleanup();
     const url = new URL(server.connectionString);
     url.pathname = "/postgres";
     adminUrl = url.toString();
@@ -45,7 +47,7 @@ try {
   const child = startTestProcessTree(command, args, env);
   const removeShutdownTask = beforeTestPostgresShutdown({
     ...child,
-    afterStop: async () => { await server?.cleanup(); },
+    afterStop: cleanup,
   });
   try {
     process.exitCode = await child.wait();
@@ -54,5 +56,5 @@ try {
     finally { removeShutdownTask(); }
   }
 } finally {
-  await server?.cleanup();
+  await cleanup?.();
 }
