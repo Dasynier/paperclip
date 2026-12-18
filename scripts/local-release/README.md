@@ -121,6 +121,7 @@ installation and instance. Supply these settings.
 | Fields | Value |
 | --- | --- |
 | `repo`, `repoId` | Exact public GitHub owner/name and numeric repository ID |
+| `actionsWorkflowSha256` | Optional SHA-256 of the reviewed `.github/workflows/local-stable.yml` to require GitHub Actions checks |
 | `companyId`, `projectId` | UUIDs from the dedicated maintenance project |
 | `mirror` | Clean, non-shallow project clone at `origin/local-stable` |
 | `gitleaks`, `cacheRoot` | Trusted Gitleaks v8 binary and reviewed build caches for Corepack, pnpm, npm, Cargo and rustup |
@@ -134,8 +135,9 @@ Use absolute canonical paths. Configure `launchd.neutralCwdOnRollback` if
 the original wrapper enters an unrelated Git repository. The operator
 process needs local board access, including the event socket, and an
 authenticated GitHub CLI. The publisher can push a new task branch and
-create a draft PR. The watcher reads the repository and writes commit
-statuses. Neither command merges PRs or changes repository permissions.
+create a draft PR. The watcher reads the repository. It writes commit
+statuses only when it runs the checks locally. Neither command merges
+PRs or changes repository permissions.
 Keep credentials out of command lines, tracked files, logs and task prompts.
 
 Set `CONTROL` to the pinned `host.mjs` and `CONFIG` to the private JSON file.
@@ -147,6 +149,32 @@ the project and the managed install.
 ```sh
 node "$CONTROL" watch --config "$CONFIG"
 ```
+
+### Use GitHub Actions for release checks
+
+Review the workflow at a trusted revision. Run the following command in
+the reviewed checkout. Copy the 64 lowercase hex digits into
+`actionsWorkflowSha256` in the private configuration and restart the watcher.
+
+```sh
+git show HEAD:.github/workflows/local-stable.yml | shasum -a 256
+```
+
+The watcher checks the workflow digest and GitHub Actions identity for
+both the PR head and the push to `local-stable`. The workflow's run name
+binds the event, PR number (zero for a push), base SHA and head SHA.
+The latest attempt must contain a successful GitHub-hosted job for each
+of `paperclip/local-stable/build`, `paperclip/local-stable/typecheck` and
+`paperclip/local-stable/test`. Each step in these jobs must pass.
+If you rerun a workflow, rerun all jobs.
+The approval covers the job IDs of both runs. A new attempt changes the
+IDs and invalidates the previous approval.
+
+With this setting the controller waits for Actions and refuses the local
+`check` command. Without it, the watcher requires local verification
+records that match the three GitHub status IDs for each revision.
+Both modes keep pre-push tests, package assembly, rehearsal and the
+decision to switch on the operator's host.
 
 ### Hand off a change
 
@@ -182,8 +210,8 @@ authorized project and task. A URL written on a task cannot register
 a release. Only the trusted publisher or an operator using `bind` can pin
 a task, PR number, branch, base and head. The watcher checks the exact PR
 head, waits for independent review and merge, then checks the actual merge
-commit again. It requires matching file trees, branch protection and the
-same three status IDs as the local records for each revision. It marks
+commit again. It requires matching file trees, branch protection and
+successful checks at both revisions. It marks
 the matching draft PR card as merged, fetches the verified Git object
 again, builds a fresh package and tests it with a disposable database,
 task and attachment. A separate release record shows which commit is

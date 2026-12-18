@@ -136,6 +136,7 @@ export function isolatedRunner(job, sha, protectedPorts, logFile) {
 }
 
 export async function checkRevision(config, revision, job) {
+  if (config.actionsWorkflowSha256 !== undefined) throw new Error("hosted_checks_enabled");
   const { repo, repoId, cacheRoot, stateDir } = config;
   const { sha, base, pr } = revision;
   validateInputs({ repo, base, head: sha });
