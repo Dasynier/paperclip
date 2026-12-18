@@ -1,0 +1,68 @@
+name: Local stable
+run-name: local-stable ${{ github.event_name }} ${{ github.event.pull_request.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+
+on:
+  pull_request:
+    branches: [local-stable]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [local-stable]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  build:
+    name: paperclip/local-stable/build
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - &pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 9.15.4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @paperclipai/paperclip-runner build:issue-thread
+      - run: pnpm build
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+      - run: pnpm --filter @paperclipai/server build:runtime
+
+  typecheck:
+    name: paperclip/local-stable/typecheck
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *node
+      - *pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/typecheck-low-memory.mjs
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+
+  test:
+    name: paperclip/local-stable/test
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *node
+      - *pnpm
+      - run: node scripts/agent-preflight.mjs --no-cache --force-install
+      - run: node --test --test-concurrency=1 scripts/self-development/*.test.mjs scripts/local-release/*.test.mjs
+      - run: pnpm test:run
