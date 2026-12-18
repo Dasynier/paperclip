@@ -1117,28 +1117,20 @@ const recoveryFakeCodex = resolve(
         ),
         previousDriverSessionId: checkpoint.sessionId,
       });
-      const [epoch] = await readdir(join(root, "authority-epochs"));
+      expect(await readdir(root)).not.toContain("authority-epochs");
+      const archives = join(root, "continuity-breaks");
+      const [continuityArchive] = await readdir(archives);
+      const archiveRoot = join(archives, continuityArchive!);
+      const epochs = join(archiveRoot, "authority-epochs");
+      const [epoch] = await readdir(epochs);
       const digest = (value: Buffer) =>
         createHash("sha256").update(value).digest("hex");
       expect(
-        digest(
-          await readFile(
-            join(root, "authority-epochs", epoch!, "runner-state.json"),
-          ),
-        ),
+        digest(await readFile(join(epochs, epoch!, "runner-state.json"))),
       ).toBe(digest(damagedRunnerBytes));
-      const [continuityArchive] = await readdir(
-        join(root, "continuity-breaks"),
-      );
       const archivedProvider = JSON.parse(
         await readFile(
-          join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
-            "runner",
-            "codex-provider-state.json",
-          ),
+          join(archiveRoot, "runner", "codex-provider-state.json"),
           "utf8",
         ),
       );
@@ -1159,16 +1151,7 @@ const recoveryFakeCodex = resolve(
         deltaCount: 16,
       });
       const priorProvider = JSON.parse(
-        await readFile(
-          join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
-            "codex-home",
-            "fake-state.json",
-          ),
-          "utf8",
-        ),
+        await readFile(join(archiveRoot, "codex-home", "fake-state.json"), "utf8"),
       );
       expect(priorProvider.nextTurn).toBe(0);
       const results = await db
@@ -2538,7 +2521,8 @@ describe("buildNativeExecutionInput wake projection", () => {
   it.each(["github", null])("restores GitHub configuration on fresh fallback and sends changes on %s resume", (externalChatProvider) => {
     const base = execution(currentRunId);
     const issue = { id: issueId, identifier: "REVIEW-1", title: "PR #1", description: null, workMode: "standard" };
-    const config = { key: "a".repeat(64), instructions: "STABLE_REVIEW_POLICY" };
+    const instructions = "STABLE_REVIEW_POLICY";
+    const config = { key: createHash("sha256").update(instructions).digest("hex"), instructions };
     const message = { id: "new-push", body: "Review new head abc123", authorType: "user", authorId: "board", createdByRunId: null };
     const args = {
       companyId, runId: currentRunId, agentId, issue, taskPrompt: "Canonical task",
