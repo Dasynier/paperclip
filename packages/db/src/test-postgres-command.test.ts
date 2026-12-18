@@ -17,7 +17,7 @@ finally {
 }
 const execute = promisify(execFile);
 
-it.skipIf(process.platform === "win32")("preserves the child exit code when ps is denied", async () => {
+async function waitWithoutPs() {
   vi.doMock("node:child_process", () => ({
     spawn,
     execFile: () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" }); },
@@ -25,9 +25,27 @@ it.skipIf(process.platform === "win32")("preserves the child exit code when ps i
   try {
     const { startTestProcessTree } = await import("./test-process-tree.js");
     const tree = startTestProcessTree(process.execPath, ["-e", "process.exit(17)"], process.env);
-    await expect(tree.wait()).resolves.toBe(17);
+    return await tree.wait();
   } finally {
     vi.doUnmock("node:child_process");
+  }
+}
+
+it.skipIf(process.platform === "win32")("preserves the child exit code when ps is denied", async () => {
+  await expect(waitWithoutPs()).resolves.toBe(17);
+});
+
+it.skipIf(process.platform === "win32").each(["EPERM", "EACCES"])("rechecks the group after a transient %s without ps", async (code) => {
+  let probes = 0;
+  const kill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+    if (signal !== 0) return true;
+    throw Object.assign(new Error("kill"), { code: ++probes === 1 ? code : "ESRCH" });
+  });
+  try {
+    await expect(waitWithoutPs()).resolves.toBe(17);
+    expect(probes).toBe(2);
+  } finally {
+    kill.mockRestore();
   }
 });
 
