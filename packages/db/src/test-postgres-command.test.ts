@@ -49,6 +49,46 @@ it.skipIf(process.platform === "win32").each(["EPERM", "EACCES"])("rechecks the 
   }
 });
 
+it("shares one cleanup and its failure between command exit and signal shutdown", async () => {
+  const previousExitCode = process.exitCode;
+  let enter!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { enter = resolve; });
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const failure = new Error("database cleanup failed");
+  const cleanup = vi.fn(async () => { enter(); await pending; throw failure; });
+  let afterStop!: () => Promise<void>;
+  vi.stubEnv("PAPERCLIP_TEST_POSTGRES_ADMIN_URL", undefined);
+  vi.doMock("./test-embedded-postgres.js", () => ({
+    computeEmbeddedPostgresTemplateKey: () => "abc",
+    startEmbeddedPostgresTestDatabase: async () => ({ connectionString: "postgres://example.invalid/test", cleanup }),
+  }));
+  vi.doMock("./client.js", () => ({ createDb: () => ({ $client: { unsafe: async () => {}, end: async () => {} } }) }));
+  vi.doMock("./test-process-tree.js", () => ({ startTestProcessTree: () => ({ wait: async () => 0, stop: async () => {} }) }));
+  vi.doMock("./test-postgres-owner.js", () => ({
+    beforeTestPostgresShutdown(task: { afterStop: () => Promise<void> }) {
+      afterStop = task.afterStop;
+      return () => {};
+    },
+  }));
+  try {
+    const command = import("./test-postgres-command.js");
+    await Promise.race([started, command]);
+    const outcomes = Promise.allSettled([command, afterStop()]);
+    release();
+    const results = await outcomes;
+    expect(cleanup).toHaveBeenCalledOnce();
+    for (const result of results) expect(result).toEqual({ status: "rejected", reason: failure });
+  } finally {
+    release();
+    process.exitCode = previousExitCode;
+    vi.doUnmock("./test-postgres-owner.js");
+    vi.doUnmock("./test-process-tree.js");
+    vi.doUnmock("./client.js");
+    vi.doUnmock("./test-embedded-postgres.js");
+    vi.unstubAllEnvs();
+  }
+});
+
 it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test command's descendants before PostgreSQL on %s", async (signal) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-command-cancel-"));
   const ready = path.join(directory, "ready"), done = path.join(directory, "done");
