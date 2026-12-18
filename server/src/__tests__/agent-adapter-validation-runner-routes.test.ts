@@ -386,17 +386,32 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
-  it("translates compatible settings during a direct Grok conversion", async () => {
+  async function convertGrokOnLinux(architecture: "x64" | "arm64") {
     const existing = await mockAgentService.getById();
     mockAgentService.getById.mockResolvedValue({ ...existing, adapterType: "grok_local",
       adapterConfig: { model: "grok-4.7", reasoningEffort: "high", command: "grok", disableWebSearch: true } });
-    const app = await createApp();
-    const res = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
-      .send({ adapterType: "paperclip_runner" }));
+    const target = vi.spyOn(await import("../lib/agent-runner-platform.js"), "localAgentRunnerTarget")
+      .mockReturnValue({ driver: "local", platform: "linux", architecture, libc: "glibc", glibcVersion: "2.41" });
+    try {
+      const app = await createApp();
+      return await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+        .send({ adapterType: "paperclip_runner" }));
+    } finally { target.mockRestore(); }
+  }
+
+  it("translates compatible settings during a direct Grok conversion", async () => {
+    const res = await convertGrokOnLinux("x64");
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const saved = mockAgentService.update.mock.calls.at(-1)?.[1];
     expect(saved).toMatchObject({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", reasoningEffort: "high", disableWebSearch: true } });
     expect(saved.adapterConfig).not.toHaveProperty("command");
+  });
+
+  it("rejects a direct Grok conversion on Linux arm64", async () => {
+    const res = await convertGrokOnLinux("arm64");
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "agent_runner_unavailable" });
+    expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
   it.each([undefined, "acpx"])("preserves an explicitly selected ACPX agent when converting Grok (provider: %s)", async provider => {
