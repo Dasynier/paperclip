@@ -55,14 +55,55 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
 
-  test:
-    name: paperclip/local-stable/test
+  suites:
+    name: paperclip/local-stable/suite/${{ matrix.suite }}
     if: github.repository_id == '1499521670'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - server-0
+          - server-1
+          - server-2
+          - server-3
+          - server-4
+          - server-5
+          - general-server-native-runner
+          - general-chat
+          - general-workspaces-a
+          - general-workspaces-b
+          - general-workspaces-c
+          - serialized
+          - operator
     steps:
       - *checkout
       - *node
       - *pnpm
       - run: node scripts/agent-preflight.mjs --no-cache --force-install
-      - run: node --test --test-concurrency=1 scripts/self-development/*.test.mjs scripts/local-release/*.test.mjs
-      - run: pnpm test:run
+      - name: Run test suite
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            server-*)
+              pnpm test:run --mode general --group general-server-without-chat-or-native-runner \
+                --shard-index "${SUITE#server-}" --shard-count 6
+              ;;
+            general-*) pnpm test:run --mode general --group "$SUITE" ;;
+            serialized) pnpm test:run --mode serialized ;;
+            operator) node --test --test-concurrency=1 scripts/self-development/*.test.mjs scripts/local-release/*.test.mjs ;;
+            *) exit 1 ;;
+          esac
+
+  test:
+    name: paperclip/local-stable/test
+    needs: suites
+    if: always() && github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every test suite to pass
+        env:
+          RESULT: ${{ needs.suites.result }}
+        run: test "$RESULT" = success
