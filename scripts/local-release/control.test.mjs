@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { approvalFor, inspectRelease } from "./policy.mjs";
 import { privateDirectory, readPrivate, taskRecord, writePrivate } from "./receipts.mjs";
 import { approve, controller, registerTask } from "./controller.mjs";
 import { store } from "./store.mjs";
+import { checkRevision } from "./verify.mjs";
 
 const config = {
   repo: "example/paperclip", repoId: 42, companyId: randomUUID(), projectId: randomUUID(), instanceId: "example",
@@ -45,6 +46,70 @@ function remote() {
   }
   return { pull, routes, receipts, inspect: () => inspectRelease(config, 8, route => routes[route], id => receipts[id], branch) };
 }
+
+function hosted({ routes }) {
+  const path = ".github/workflows/local-stable.yml";
+  const contents = Buffer.from("reviewed workflow");
+  const actionsWorkflowSha256 = createHash("sha256").update(contents).digest("hex");
+  function workflow(id, event, head_sha, head_branch, pr) {
+    const file = { type: "file", path, encoding: "base64", content: contents.toString("base64") };
+    const run = {
+      path, id, event, head_sha, head_branch, check_suite_id: id, run_attempt: 2,
+      repository, head_repository: repository, status: "completed", conclusion: "success",
+      pull_requests: [], display_title: `local-stable ${event} ${pr} ${base} ${head_sha}`,
+    };
+    const suite = { id, repository, head_sha, head_branch, app: { id: 15368, slug: "github-actions" } };
+    const jobs = ["build", "typecheck", "test"].map((name, i) => ({
+      id: id + i, run_id: id, head_sha, head_branch, run_attempt: 2, name: "paperclip/local-stable/" + name,
+      runner_group_name: "GitHub Actions", status: "completed", conclusion: "success",
+      steps: [{ status: "completed", conclusion: "success" }],
+    }));
+    const runs = { total_count: 1, workflow_runs: [run] };
+    routes[`/actions/runs?head_sha=${head_sha}&event=${event}&per_page=100`] = runs;
+    routes[`/contents/${path}?ref=${head_sha}`] = file;
+    routes[`/check-suites/${id}`] = suite;
+    routes[`/actions/runs/${id}/attempts/2/jobs?per_page=100`] = { total_count: jobs.length, jobs };
+    return { runs, run, file, suite, jobs };
+  }
+  return {
+    actionsWorkflowSha256,
+    pr: workflow(10, "pull_request", head, branch, 8),
+    push: workflow(20, "push", sha, "local-stable", 0),
+  };
+}
+
+test("the approved Actions workflow must pass on the exact PR and protected push", async () => {
+  for (const [alter, state] of [
+    [x => x.pr.run.display_title = "another PR", "untrusted"],
+    [x => x.pr.run.head_repository = { ...repository, id: 1 }, "untrusted"],
+    [x => x.pr.run.head_branch = "codex/other", "untrusted"],
+    [x => x.pr.file.content = "ZmFrZQ==", "untrusted"],
+    [x => x.pr.suite.app.id++, "untrusted"],
+    [x => x.push.run.head_sha = head, "untrusted"],
+    [x => x.push.run.event = "workflow_dispatch", "untrusted"],
+    [x => { x.push.runs.workflow_runs.push(x.push.run); x.push.runs.total_count++; }, "untrusted"],
+    [x => x.push.runs.total_count++, "untrusted"],
+    [x => x.push.run.conclusion = "cancelled", "failed_ci"],
+    [x => x.push.jobs.pop(), "untrusted"],
+    [x => x.pr.jobs[0].run_attempt--, "untrusted"],
+    [x => x.pr.jobs[0].run_id++, "untrusted"],
+    [x => x.push.jobs[0].head_sha = head, "untrusted"],
+    [x => x.push.jobs[0].id++, "untrusted"],
+    [x => x.push.jobs[0].name = x.push.jobs[1].name, "untrusted"],
+    [x => x.pr.jobs[1].runner_group_name = "self-hosted", "untrusted"],
+    [x => x.push.jobs[0].conclusion = "skipped", "failed_ci"],
+    [x => x.push.jobs[0].steps[0].conclusion = "skipped", "failed_ci"],
+    [x => x.pr.jobs[1].steps = [], "untrusted"],
+    [x => x.pr.jobs[2].conclusion = "failure", "failed_ci"],
+  ]) {
+    const r = remote();
+    const actions = hosted(r);
+    const local = { ...config, actionsWorkflowSha256: actions.actionsWorkflowSha256 };
+    alter(actions);
+    const result = await inspectRelease(local, 8, route => r.routes[route], () => assert.fail("used local CI"), branch);
+    assert.equal(result.state, state, String(alter));
+  }
+});
 
 test("only a same-repository merge with matching local PR and merge receipts qualifies", async () => {
   const result = await remote().inspect();
@@ -222,6 +287,42 @@ function pipeline(t) {
   const pin = { issue: row.id, number: 8, head, base, branch };
   return { local, pin, row, products, calls, file, services, r, previous, paths };
 }
+
+test("hosted checks wait without running locally and changed job IDs invalidate approval", async t => {
+  const { local, pin, row, calls, file, services, r, previous, paths } = pipeline(t);
+  const { actionsWorkflowSha256, pr, push } = hosted(r);
+  local.actionsWorkflowSha256 = actionsWorkflowSha256;
+  assert.throws(() => controller({ ...local, actionsWorkflowSha256: "" }, services));
+  await assert.rejects(checkRevision(local, {}), /hosted_checks_enabled/);
+  registerTask(local, pin);
+  const { processTask } = controller(local, services);
+  const expectState = async state => {
+    await processTask(row.id);
+    assert.equal(readPrivate(file("tasks")).state, state);
+    assert.ok(!calls.includes(head) && !calls.includes(sha));
+  };
+  Object.assign(r.pull, { merged: false, state: "open" });
+  pr.runs.workflow_runs = [];
+  pr.runs.total_count = 0;
+  await expectState("checking_pr");
+  pr.runs.workflow_runs.push(pr.run);
+  pr.runs.total_count++;
+  await expectState("review");
+  Object.assign(r.pull, { merged: true, state: "closed" });
+  Object.assign(push.run, { status: "in_progress", conclusion: null });
+  await expectState("checking");
+  assert.equal(readPrivate(file("requests")), null);
+  Object.assign(push.run, { status: "completed", conclusion: "success" });
+  await expectState("awaiting_approval");
+  const request = readPrivate(file("requests"));
+  assert.deepEqual(request.headChecks, { build: 10, typecheck: 11, test: 12 });
+  assert.deepEqual(request.checks, { build: 20, typecheck: 21, test: 22 });
+  approve(local, { issue: row.id, number: pin.number, sha, currentDigest: request.currentDigest,
+    packageDigest: request.digest, compatibleFrom: base });
+  push.jobs[2].id = 30;
+  await expectState("untrusted");
+  assert.equal(fs.realpathSync(paths.currentPath), previous);
+});
 
 test("only a bound task runs checks, then waits locally for this exact deployment", async t => {
   const { local, pin, row, products, calls, file, services, r, previous, paths } = pipeline(t);

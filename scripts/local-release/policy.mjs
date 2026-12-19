@@ -1,11 +1,15 @@
+import { actionsChecks } from "./actions.mjs";
+
 const branch = "local-stable";
 export const fullSha = /^[a-f0-9]{40}$/;
 export const digest = /^[a-f0-9]{64}$/;
 export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
-export function validateSource({repo, repoId}) {
+export function validateSource({repo, repoId, actionsWorkflowSha256}) {
   if (!/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(repo) ||
-      !Number.isSafeInteger(repoId) || repoId < 1) {
+      !Number.isSafeInteger(repoId) || repoId < 1 ||
+      (actionsWorkflowSha256 !== undefined &&
+        (typeof actionsWorkflowSha256 !== "string" || !digest.test(actionsWorkflowSha256)))) {
     throw new Error("Invalid release source");
   }
 }
@@ -29,6 +33,7 @@ export async function protectedTip(read, sha) {
 }
 
 export function reviewedChecks(config, sha, base, pr, evidence, remote) {
+  if (config.actionsWorkflowSha256 !== undefined) return "untrusted";
   if (!evidence) return "checking";
   if (evidence.repoId !== config.repoId || evidence.repo !== config.repo || evidence.sha !== sha ||
       evidence.base !== base || evidence.pr !== pr || remote.sha !== sha || !Array.isArray(remote.statuses) ||
@@ -43,8 +48,15 @@ export function reviewedChecks(config, sha, base, pr, evidence, remote) {
   return "qualified";
 }
 
-// Local receipts are written by the pinned controller, outside the sandbox.
-// A green status posted by another process cannot replace those receipts.
+export async function revisionChecks(config, revision, read, evidenceFor) {
+  if (config.actionsWorkflowSha256) return actionsChecks(config, revision, read, checks);
+  const { sha, base, pr } = revision;
+  const evidence = await evidenceFor(sha);
+  const remote = evidence && await read(`/commits/${sha}/status?per_page=100`);
+  const state = reviewedChecks(config, sha, base, pr, evidence, remote);
+  return { state, checks: evidence?.checks };
+}
+
 export async function inspectRelease(config, number, read, evidenceFor, expectedBranch) {
   validateSource(config);
   if (!Number.isSafeInteger(number) || number < 1) throw new Error("Invalid PR number");
@@ -71,12 +83,13 @@ export async function inspectRelease(config, number, read, evidenceFor, expected
       head.commit.tree.sha !== merged.commit?.tree?.sha) return { state: "untrusted", sha };
   const revision = { sha, base, head: pull.head.sha };
   for (const [id, pr] of [[pull.head.sha, number], [sha, null]]) {
-    const evidence = await evidenceFor(id);
-    const statuses = evidence && await read(`/commits/${id}/status?per_page=100`);
-    const state = reviewedChecks(config, id, base, pr, evidence, statuses);
-    if (state !== "qualified") return { ...revision, state: pr && state === "checking" ? "untrusted" : state };
-    if (pr) revision.headChecks = evidence.checks;
-    else revision.checks = evidence.checks;
+    const proof = await revisionChecks(config, { sha: id, base, pr, branch: pr ? pull.head.ref : branch }, read, evidenceFor);
+    if (proof.state !== "qualified") {
+      const missingLocalPR = pr && !config.actionsWorkflowSha256 && proof.state === "checking";
+      return { ...revision, state: missingLocalPR ? "untrusted" : proof.state };
+    }
+    if (pr) revision.headChecks = proof.checks;
+    else revision.checks = proof.checks;
   }
   return { state: "qualified", ...revision };
 }

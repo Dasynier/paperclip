@@ -6,7 +6,7 @@ import { stagePackage } from "./build.mjs";
 import { loadTask, localClient, loopback, reflectMerge, watchTasks } from "./events.mjs";
 import { createLaunchdSupervisor } from "./launchd.mjs";
 import { digestPayload } from "./payload.mjs";
-import { approvalFor, digest, fullSha, inspectRelease, protectedTip, reviewedChecks, uuid, validateSource } from "./policy.mjs";
+import { approvalFor, digest, fullSha, inspectRelease, protectedTip, revisionChecks, uuid, validateSource } from "./policy.mjs";
 import { privateDirectory, readPrivate, taskRecord, writePrivate } from "./receipts.mjs";
 import { checkAssets, rehearseCandidate } from "./rehearse.mjs";
 import { check, payloadInfo, store } from "./store.mjs";
@@ -109,17 +109,18 @@ export function controller(config, services = {}) {
     let release = await inspect(pin);
     if ((release.head && head !== release.head) || (release.base && base !== release.base)) return post("rejected");
     if (release.state === "review") {
-      if (!evidence(head)) {
+      if (!config.actionsWorkflowSha256 && !evidence(head)) {
         await post("checking_pr", { sha: head });
         try { await verify(config, { sha: head, base, pr: number }); }
         catch { return post("failed_ci", { sha: head }); }
       }
-      const statuses = await github("/commits/" + head + "/status?per_page=100");
-      const state = reviewedChecks(config, head, base, number, evidence(head), statuses);
+      const revision = { sha: head, base, pr: number, branch: pin.branch };
+      const { state } = await revisionChecks(config, revision, github, evidence);
+      if (state === "checking") return post("checking_pr", { sha: head });
       return post(state === "qualified" ? "review" : state, { sha: head });
     }
     const { sha } = release;
-    if (release.state === "checking" && !evidence(sha)) {
+    if (!config.actionsWorkflowSha256 && release.state === "checking" && !evidence(sha)) {
       await post("checking", { sha });
       try { await verify(config, { sha, base }); }
       catch { return post("failed_ci", { sha }); }

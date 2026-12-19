@@ -28,6 +28,7 @@ import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } f
 import * as controllerLeases from "../services/legacy-controller-lease.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
 import * as runEvents from "../services/heartbeat-run-events.js";
+import * as runCancellation from "../services/run-cancellation.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -10302,11 +10303,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         .where(eq(agents.id, agentId));
       const heartbeat = heartbeatService(db);
       await heartbeat.resumeQueuedRuns();
-      const running = await waitForValue(async () =>
-        runningProcesses.get(runId),
-      );
-      expect(running?.child.pid).toBeTruthy();
       await ready;
+      expect(runningProcesses.get(runId)?.child.pid).toBeTruthy();
       const cancellation = heartbeat
         .cancelRun(runId, "Stopped by test operator")
         .then(
@@ -10318,6 +10316,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       let writeSpy: ReturnType<typeof vi.spyOn> | undefined;
       let first!: Awaited<typeof cancellation>;
       let second: Awaited<typeof cancellation> | undefined;
+      const requestSpy = vi.spyOn(runCancellation, "requestedRunCancellation");
       try {
         await terminated;
         expect(await waitForValue(async () => observedResult)).toMatchObject(
@@ -10340,9 +10339,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
               return { run: null, error };
             },
           );
-        // The child is gone, but the owned shutdown operation has not settled.
-        // Its signal cannot be classified as successful task completion.
-        await new Promise((resolve) => setTimeout(resolve, 150));
+        await vi.waitFor(() => {
+          expect(requestSpy).toHaveBeenCalledWith(expect.anything(), "Duplicate Stop");
+        }, { timeout: 10_000 });
         expect((await heartbeat.getRun(runId))?.status).toBe("running");
         expect(duplicateSettled).toBe(false);
         if (failure === "write") {
@@ -10352,6 +10351,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           writeSpy = vi.spyOn(db, "transaction").mockRejectedValueOnce(error);
         }
       } finally {
+        requestSpy.mockRestore();
         releaseTermination();
         [first, second] = await Promise.all([cancellation, duplicate]);
         writeSpy?.mockRestore();

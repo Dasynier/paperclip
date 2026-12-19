@@ -1,0 +1,109 @@
+name: Local stable
+run-name: local-stable ${{ github.event_name }} ${{ github.event.pull_request.number || 0 }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+
+on:
+  pull_request:
+    branches: [local-stable]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [local-stable]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  build:
+    name: paperclip/local-stable/build
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - &pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 9.15.4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @paperclipai/paperclip-runner build:issue-thread
+      - run: pnpm build
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+      - run: pnpm --filter @paperclipai/server build:runtime
+
+  typecheck:
+    name: paperclip/local-stable/typecheck
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *node
+      - *pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/typecheck-low-memory.mjs
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+
+  suites:
+    name: paperclip/local-stable/suite/${{ matrix.suite }}
+    if: github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - server-0
+          - server-1
+          - server-2
+          - server-3
+          - server-4
+          - server-5
+          - general-server-native-runner
+          - general-chat
+          - general-workspaces-a
+          - general-workspaces-b
+          - general-workspaces-c
+          - serialized
+          - operator
+    steps:
+      - *checkout
+      - *node
+      - *pnpm
+      - run: node scripts/agent-preflight.mjs --no-cache --force-install
+      - name: Run test suite
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            server-*)
+              pnpm test:run --mode general --group general-server-without-chat-or-native-runner \
+                --shard-index "${SUITE#server-}" --shard-count 6
+              ;;
+            general-*) pnpm test:run --mode general --group "$SUITE" ;;
+            serialized) pnpm test:run --mode serialized ;;
+            operator) node --test --test-concurrency=1 scripts/self-development/*.test.mjs scripts/local-release/*.test.mjs ;;
+            *) exit 1 ;;
+          esac
+
+  test:
+    name: paperclip/local-stable/test
+    needs: suites
+    if: always() && github.repository_id == '1499521670'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every test suite to pass
+        env:
+          RESULT: ${{ needs.suites.result }}
+        run: test "$RESULT" = success
